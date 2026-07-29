@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Scan any webpage for image and video assets, see what Cloudinary delivers, analyze transformations, and compare original, current, and optimized file sizes.">
-  <meta property="og:title" content="Cloudinary Media Delivery Analyzer">
-  <meta property="og:description" content="Inventory page media, classify Cloudinary delivery, and measure optimization savings.">
+  <meta name="description" content="Paste any public page URL to find images and videos, see which use Cloudinary, and estimate how much smaller they could be.">
+  <meta property="og:title" content="Cloudinary Media Analyzer">
+  <meta property="og:description" content="Find images and videos on a page and see how Cloudinary could optimize them.">
   <meta property="og:type" content="website">
   <meta property="og:image" content="https://res.cloudinary.com/doxfstysv/image/upload/c_fill,g_auto,w_1200,h_630,dpr_auto/f_auto/q_auto/v1783615661/SpacEx_Getty-1360560315_m8u9dx.jpg">
   <meta name="twitter:card" content="summary_large_image">
-  <title>Cloudinary Media Delivery Analyzer</title>
+  <title>Cloudinary Media Analyzer</title>
   <link rel="preconnect" href="https://res.cloudinary.com">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -19,7 +19,7 @@
 <body>
   <a class="skip-link" href="#scanner">Skip to scanner</a>
   <header class="site-header">
-    <a class="brand" href="#top" aria-label="Cloudinary Media Delivery Analyzer home">
+    <a class="brand" href="#top" aria-label="Cloudinary Media Analyzer home">
       <svg aria-hidden="true" viewBox="0 0 36 24" width="36" height="24">
         <path d="M10.5 20.5h16.2c4.3 0 7.8-3.3 7.8-7.3 0-3.8-3.2-6.9-7.2-7.2A10.2 10.2 0 0 0 18.5 1C13.8 1 9.8 4 8.4 8.1 4.4 8.7 1.5 11.7 1.5 15.3c0 2.9 2.2 5.2 5 5.2h4Z" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
       </svg>
@@ -35,25 +35,57 @@
   <main id="top">
     <section class="hero">
       <div class="hero-copy">
-        <p class="eyebrow">Delivery inventory + optimization</p>
+        <p class="eyebrow">Page scan · images &amp; videos</p>
         <h1>Cloudinary<br><em>Media Analyzer</em></h1>
-        <p class="hero-lede">Paste any public page URL. We inventory image and video assets, flag what Cloudinary already delivers, unpack transformations, and compare original, current, and optimized file sizes.</p>
+        <p class="hero-lede">Paste any public page URL. We’ll find images and videos, show which use Cloudinary, and estimate how much smaller they could be.</p>
       </div>
     </section>
 
     <section class="scanner" id="scanner" aria-labelledby="scanner-title">
       <div class="scanner-panel">
         <h2 id="scanner-title">Scan a page</h2>
-        <p class="scanner-lede">Public HTTPS pages only. Content is fetched through Jina Reader so the browser can read cross-origin HTML.</p>
+        <p class="scanner-lede">Works on public websites. We use a page-reading service to load the page for you.</p>
         <form id="scan-form" class="scan-form">
           <label class="visually-hidden" for="page-url">Webpage URL</label>
           <input id="page-url" name="page-url" type="url" inputmode="url" autocomplete="url" placeholder="https://www.example.com/page" required>
           <button class="primary-button" type="submit" id="scan-button">Scan page</button>
         </form>
-        <div class="sample-chips" aria-label="Sample pages">
-          <span>Try:</span>
+
+        <div id="scan-wait" class="scan-wait" hidden>
+          <div class="scan-wait-stage" aria-hidden="true">
+            <div class="scan-wait-page">
+              <div class="scan-wait-chrome">
+                <span></span><span></span><span></span>
+              </div>
+              <div class="scan-wait-body">
+                <div class="scan-wait-hero-block"></div>
+                <div class="scan-wait-media scan-wait-media-a"></div>
+                <div class="scan-wait-media scan-wait-media-b"></div>
+                <div class="scan-wait-media scan-wait-media-c"></div>
+                <div class="scan-wait-line"></div>
+                <div class="scan-wait-line short"></div>
+              </div>
+              <div class="scan-wait-beam"></div>
+            </div>
+            <div class="scan-wait-float scan-wait-float-1">img</div>
+            <div class="scan-wait-float scan-wait-float-2">video</div>
+            <div class="scan-wait-float scan-wait-float-3">f_auto</div>
+          </div>
+          <div class="scan-wait-copy">
+            <p class="scan-wait-eyebrow">Working on it</p>
+            <p id="scan-status" class="scan-status" role="status" aria-live="polite"></p>
+            <ol class="scan-wait-steps" id="scan-wait-steps" aria-label="Scan progress">
+              <li data-step="lookup">Look up the page</li>
+              <li data-step="load">Load page &amp; find media</li>
+              <li data-step="html">Read image &amp; video tags</li>
+              <li data-step="analyze">Score recommendations</li>
+            </ol>
+            <p class="scan-wait-tip" id="scan-wait-tip"></p>
+            <p class="scan-wait-timer">Elapsed <span id="scan-wait-elapsed">0s</span> · public pages can take a bit</p>
+          </div>
         </div>
-        <p id="scan-status" class="scan-status" role="status" aria-live="polite"></p>
+
+        <p id="scan-done" class="scan-done" hidden role="status" aria-live="polite"></p>
         <p id="scan-error" class="scan-error" hidden></p>
       </div>
     </section>
@@ -62,40 +94,64 @@
       <div class="results-toolbar">
         <h2>Results</h2>
         <div class="toolbar-actions">
-          <button type="button" class="ghost-button" id="export-json">Export JSON</button>
+          <button type="button" class="ghost-button" id="export-summary">Export customer summary</button>
           <button type="button" class="ghost-button" id="export-csv">Export CSV</button>
+          <button type="button" class="ghost-button" id="export-json">Export for developers (JSON)</button>
         </div>
       </div>
 
+      <p class="scanned-page" id="scanned-page" hidden></p>
+      <h3 class="overview-heading">Scan overview</h3>
       <div class="summary-strip" id="summary-strip" aria-live="polite"></div>
 
       <div class="filter-row" role="group" aria-label="Filter assets">
-        <button type="button" class="filter-chip is-active" data-filter="all">All</button>
+        <button type="button" class="filter-chip is-active" data-filter="all">All in list</button>
+        <button type="button" class="filter-chip" data-filter="image">Images</button>
+        <button type="button" class="filter-chip" data-filter="video">Videos</button>
         <button type="button" class="filter-chip" data-filter="cloudinary">Cloudinary</button>
-        <button type="button" class="filter-chip" data-filter="custom_origin">Custom origin</button>
-        <button type="button" class="filter-chip" data-filter="other">Not Cloudinary</button>
-        <button type="button" class="filter-chip" data-filter="recommendations">Has recommendations</button>
+        <button type="button" class="filter-chip" data-filter="custom_origin">Cloudinary (your domain)</button>
+        <button type="button" class="filter-chip" data-filter="recommendations">Needs improvement</button>
+        <p class="filter-legend">Needs attention = fix soon · Needs improvement = recommended · Note = FYI</p>
+        <label class="page-size-label" for="page-size">
+          Rows per page
+          <select id="page-size">
+            <option value="5">5</option>
+            <option value="10" selected>10</option>
+            <option value="25">25</option>
+            <option value="50">50</option>
+          </select>
+        </label>
       </div>
 
       <div class="results-layout">
-        <div class="asset-list" id="asset-list"></div>
+        <div class="list-column">
+          <div class="asset-list" id="asset-list"></div>
+          <nav id="results-pagination" class="results-pagination" aria-label="Asset list pages" hidden>
+            <button type="button" class="ghost-button" id="page-previous">← Previous</button>
+            <label class="page-jumper" for="page-input">
+              Page
+              <input id="page-input" type="number" min="1" max="1" value="1" inputmode="numeric" aria-label="Go to page">
+              <span id="page-total">of 1</span>
+            </label>
+            <button type="button" class="ghost-button" id="page-next">Next →</button>
+          </nav>
+        </div>
         <aside class="asset-detail" id="asset-detail" aria-live="polite">
-          <p class="detail-empty">Select an asset to inspect transformations, findings, and sizes.</p>
+          <p class="detail-empty">Open More details to see file sizes and suggested improvements.</p>
         </aside>
       </div>
     </section>
 
     <section class="about" id="about">
       <h2>About this demo</h2>
-      <p>Unofficial community demo—not an official Cloudinary product. Analysis is heuristic based on public HTML and delivery URLs.</p>
-      <p>Page HTML is retrieved via <a href="https://github.com/jina-ai/reader" rel="noreferrer" target="_blank">Jina Reader</a>. Do not scan private or confidential sites. Rate limits may apply; wait and retry on HTTP 429.</p>
-      <p>Non-Cloudinary optimized sizes are measured by delivering the remote URL through <code>res.cloudinary.com/doxfstysv/.../fetch/</code> with <code>f_auto,q_auto</code>.</p>
+      <p>Unofficial community demo—not an official Cloudinary product. Results are based on what’s publicly visible in the page’s HTML and image/video links—not a full site crawl.</p>
+      <p>The list shows Cloudinary images and videos only (including those served from your own domain). Other media are counted in the overview. Open <strong>More details</strong> to measure file sizes and see suggested improvements.</p>
     </section>
   </main>
 
   <footer class="site-footer">
-    <p>Cloudinary Media Delivery Analyzer · Free static demo for GitHub Pages</p>
-    <p>Privacy: scans run in your browser; page content passes through Jina Reader.</p>
+    <p>Cloudinary Media Analyzer · Free online demo</p>
+    <p>Privacy: scans run in your browser; page content passes through a page-reading service.</p>
   </footer>
 
   <script type="module" src="./app.js"></script>
