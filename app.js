@@ -1,15 +1,31 @@
+import {
+  classificationLabel,
+  deliveryTypeLabel,
+  helperStatusLabel,
+  tokenGloss
+} from "./lib/detect.js";
 import { parseAnalyzerQuery, replaceAnalyzerQuery, safeDecodeURIComponent } from "./lib/deep-links.js";
-import { classificationLabel } from "./lib/detect.js";
 import { formatBytes, formatSavings, measureUrlsInBatches } from "./lib/measurements.js";
-import { SAMPLE_SCAN_PAGES, scanPage } from "./lib/scanner.js";
+import {
+  buildCustomerSummaryText,
+  fixOwnerLabel,
+  impactLabel,
+  sortFindingsForWalkthrough
+} from "./lib/recommendations.js";
+import { scanPage } from "./lib/scanner.js";
+
+const PAGE_SIZE_OPTIONS = [5, 10, 25, 50];
+const DEFAULT_PAGE_SIZE = 10;
 
 const state = {
   scan: null,
   filter: "all",
   selectedId: null,
   sizes: new Map(),
-  measuring: false,
-  abortController: null
+  measuringDetail: false,
+  abortController: null,
+  page: 1,
+  pageSize: DEFAULT_PAGE_SIZE
 };
 
 const els = {
@@ -18,29 +34,148 @@ const els = {
   button: document.getElementById("scan-button"),
   status: document.getElementById("scan-status"),
   error: document.getElementById("scan-error"),
-  samples: document.querySelector(".sample-chips"),
   results: document.getElementById("results"),
+  scannedPage: document.getElementById("scanned-page"),
   summary: document.getElementById("summary-strip"),
   list: document.getElementById("asset-list"),
   detail: document.getElementById("asset-detail"),
   exportJson: document.getElementById("export-json"),
-  exportCsv: document.getElementById("export-csv")
+  exportCsv: document.getElementById("export-csv"),
+  exportSummary: document.getElementById("export-summary"),
+  wait: document.getElementById("scan-wait"),
+  waitSteps: document.getElementById("scan-wait-steps"),
+  waitTip: document.getElementById("scan-wait-tip"),
+  waitElapsed: document.getElementById("scan-wait-elapsed"),
+  done: document.getElementById("scan-done"),
+  pagination: document.getElementById("results-pagination"),
+  pagePrevious: document.getElementById("page-previous"),
+  pageNext: document.getElementById("page-next"),
+  pageInput: document.getElementById("page-input"),
+  pageTotal: document.getElementById("page-total"),
+  pageSize: document.getElementById("page-size")
 };
 
-SAMPLE_SCAN_PAGES.forEach((sample) => {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.textContent = sample.label;
-  button.addEventListener("click", () => {
-    els.input.value = sample.url;
-    els.form.requestSubmit();
-  });
-  els.samples.append(button);
-});
+const WAIT_TIPS = [
+  "While we dig: open Top opportunities first when results land—it’s the fastest walkthrough path.",
+  "We’ll flag full-size originals, lazy-loaded heroes, and missing modern formats.",
+  "File sizes measure when you open More details—so the scan stays snappy.",
+  "Already-optimized assets show up as wins, so the story isn’t only problems.",
+  "Suggested links are labeled for developers—customers can stick to the plain-language findings.",
+  "Public pages only. If a site blocks scanners, try a simpler public URL."
+];
 
-const setStatus = (message, busy = false) => {
-  els.status.textContent = message || "";
-  els.status.classList.toggle("is-busy", busy);
+const STEP_ORDER = ["lookup", "load", "html", "analyze"];
+
+const waitState = {
+  tipTimer: null,
+  elapsedTimer: null,
+  startedAt: 0,
+  tipIndex: 0
+};
+
+const stopWaitTimers = () => {
+  if (waitState.tipTimer) {
+    clearInterval(waitState.tipTimer);
+    waitState.tipTimer = null;
+  }
+  if (waitState.elapsedTimer) {
+    clearInterval(waitState.elapsedTimer);
+    waitState.elapsedTimer = null;
+  }
+};
+
+const formatElapsed = (ms) => {
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const remain = seconds % 60;
+  return `${minutes}m ${remain}s`;
+};
+
+const setWaitStep = (step) => {
+  if (!els.waitSteps) return;
+  const index = STEP_ORDER.indexOf(step);
+  els.waitSteps.querySelectorAll("li").forEach((item) => {
+    const itemStep = item.dataset.step;
+    const itemIndex = STEP_ORDER.indexOf(itemStep);
+    item.classList.toggle("is-active", itemStep === step);
+    item.classList.toggle("is-done", index > itemIndex && itemIndex >= 0);
+  });
+};
+
+const rotateWaitTip = () => {
+  if (!els.waitTip) return;
+  els.waitTip.classList.remove("is-visible");
+  window.setTimeout(() => {
+    waitState.tipIndex = (waitState.tipIndex + 1) % WAIT_TIPS.length;
+    els.waitTip.textContent = WAIT_TIPS[waitState.tipIndex];
+    els.waitTip.classList.add("is-visible");
+  }, 180);
+};
+
+const showWaitPanel = (message, step = "lookup") => {
+  if (els.done) {
+    els.done.hidden = true;
+    els.done.textContent = "";
+  }
+  if (!els.wait) {
+    els.status.textContent = message || "";
+    return;
+  }
+  els.wait.hidden = false;
+  els.wait.classList.add("is-active");
+  els.status.textContent = message || "Scanning…";
+  setWaitStep(step);
+
+  if (!waitState.startedAt) {
+    waitState.startedAt = Date.now();
+    waitState.tipIndex = Math.floor(Math.random() * WAIT_TIPS.length);
+    if (els.waitTip) {
+      els.waitTip.textContent = WAIT_TIPS[waitState.tipIndex];
+      els.waitTip.classList.add("is-visible");
+    }
+    if (els.waitElapsed) els.waitElapsed.textContent = "0s";
+    stopWaitTimers();
+    waitState.elapsedTimer = window.setInterval(() => {
+      if (els.waitElapsed) {
+        els.waitElapsed.textContent = formatElapsed(Date.now() - waitState.startedAt);
+      }
+    }, 250);
+    waitState.tipTimer = window.setInterval(rotateWaitTip, 4200);
+  }
+};
+
+const hideWaitPanel = () => {
+  stopWaitTimers();
+  waitState.startedAt = 0;
+  if (els.wait) {
+    els.wait.hidden = true;
+    els.wait.classList.remove("is-active");
+  }
+  if (els.waitSteps) {
+    els.waitSteps.querySelectorAll("li").forEach((item) => {
+      item.classList.remove("is-active", "is-done");
+    });
+  }
+};
+
+const setStatus = (message, busy = false, { step } = {}) => {
+  if (busy) {
+    showWaitPanel(message, step || "lookup");
+    return;
+  }
+  hideWaitPanel();
+  if (els.done) {
+    if (message) {
+      els.done.hidden = false;
+      els.done.textContent = message;
+    } else {
+      els.done.hidden = true;
+      els.done.textContent = "";
+    }
+  } else if (els.status) {
+    els.status.textContent = message || "";
+  }
 };
 
 const setError = (message) => {
@@ -55,9 +190,17 @@ const setError = (message) => {
 
 const assetKey = (asset) => asset.url;
 
+const isListedAsset = (asset) =>
+  asset.classification === "cloudinary" || asset.classification === "custom_origin";
+
+const listedAssets = () => (state.scan?.assets || []).filter(isListedAsset);
+
 const filteredAssets = () => {
-  const assets = state.scan?.assets || [];
+  const assets = listedAssets();
   if (state.filter === "all") return assets;
+  if (state.filter === "image" || state.filter === "video") {
+    return assets.filter((asset) => asset.mediaType === state.filter);
+  }
   if (state.filter === "recommendations") {
     return assets.filter((asset) =>
       asset.analysis.findings.some((finding) => finding.severity === "error" || finding.severity === "warning")
@@ -66,37 +209,84 @@ const filteredAssets = () => {
   return assets.filter((asset) => asset.classification === state.filter);
 };
 
+const getPageSize = () => {
+  const value = Number(els.pageSize?.value || state.pageSize);
+  return PAGE_SIZE_OPTIONS.includes(value) ? value : DEFAULT_PAGE_SIZE;
+};
+
+const getTotalPages = (totalItems) => Math.max(1, Math.ceil(totalItems / getPageSize()));
+
+const clampPage = (page, totalPages) => Math.min(Math.max(1, page), totalPages);
+
+const pagedAssets = () => {
+  const assets = filteredAssets();
+  const totalPages = getTotalPages(assets.length);
+  state.page = clampPage(state.page, totalPages);
+  state.pageSize = getPageSize();
+  const start = (state.page - 1) * state.pageSize;
+  return {
+    assets: assets.slice(start, start + state.pageSize),
+    total: assets.length,
+    totalPages,
+    start: assets.length ? start + 1 : 0,
+    end: Math.min(start + state.pageSize, assets.length)
+  };
+};
+
+const renderPagination = ({ total, totalPages, start, end }) => {
+  if (!els.pagination) return;
+  if (total <= state.pageSize && totalPages <= 1) {
+    els.pagination.hidden = true;
+    return;
+  }
+
+  els.pagination.hidden = false;
+  els.pageInput.min = "1";
+  els.pageInput.max = String(totalPages);
+  els.pageInput.value = String(state.page);
+  els.pageTotal.textContent = `of ${totalPages} · showing ${start}–${end} of ${total}`;
+  els.pagePrevious.disabled = state.page <= 1;
+  els.pageNext.disabled = state.page >= totalPages;
+};
+
 const sizeFor = (url) => {
   if (!url) return null;
-  return state.sizes.get(url) || null;
+  const entry = state.sizes.get(url);
+  // Ignore in-flight promises; UI waits for resolved size objects.
+  if (!entry || typeof entry.then === "function") return null;
+  return entry;
 };
 
 const sizeLabel = (entry) => {
-  if (!entry || entry.unavailable || !entry.bytes) return "Unavailable";
+  if (!entry) return "—";
+  if (entry.unavailable || !entry.bytes) return "Couldn’t measure";
   return formatBytes(entry.bytes);
+};
+
+const hasResolvedSize = (url) => {
+  const entry = state.sizes.get(url);
+  return Boolean(entry && typeof entry.then !== "function");
 };
 
 const bytesOf = (entry) => (entry && !entry.unavailable ? entry.bytes : 0);
 
 const computeAggregateSavings = (assets) => {
   let saved = 0;
-  let countable = 0;
   assets.forEach((asset) => {
     const current = sizeFor(asset.url);
-    const optimizedUrl = asset.analysis.suggestedUrl || asset.url;
+    const optimizedUrl = asset.analysis.suggestedUrl;
+    if (!optimizedUrl) return;
     const optimized = sizeFor(optimizedUrl);
     if (bytesOf(current) > 0 && bytesOf(optimized) > 0) {
       saved += Math.max(0, bytesOf(current) - bytesOf(optimized));
-      countable += 1;
     }
   });
-  return { saved, countable };
+  return saved;
 };
 
 const badgeClass = (classification) => {
   if (classification === "cloudinary") return "badge-cloudinary";
   if (classification === "custom_origin") return "badge-custom";
-  if (classification === "data") return "badge-data";
   return "badge-other";
 };
 
@@ -107,137 +297,326 @@ const worstSeverity = (findings) => {
   return null;
 };
 
+const severityLabel = (severity) => {
+  if (severity === "error") return "Needs attention";
+  if (severity === "warning") return "Recommended";
+  if (severity === "info") return "Note";
+  return severity || "";
+};
+
+const assetStatusLabel = (findings) => {
+  const severity = worstSeverity(findings);
+  if (severity === "error") return "Needs attention";
+  if (severity === "warning") return "Needs improvement";
+  if (severity === "info") return "Note";
+  return "Looks good";
+};
+
+const assetStatusClass = (findings) => {
+  const severity = worstSeverity(findings);
+  if (severity === "error") return "badge-error";
+  if (severity === "warning") return "badge-warning";
+  if (severity === "info") return "badge-info";
+  return "badge-ok";
+};
+
+const escapeHtml = (value) => String(value)
+  .replaceAll("&", "&amp;")
+  .replaceAll("<", "&lt;")
+  .replaceAll(">", "&gt;")
+  .replaceAll('"', "&quot;");
+
+const assetDisplayName = (asset) => {
+  const segments = asset.analysis?.parsed?.assetSegments;
+  if (segments?.length) {
+    const withoutVersion = segments.filter((segment) => !/^v\d+$/.test(segment));
+    const candidate = withoutVersion[withoutVersion.length - 1] || segments[segments.length - 1];
+    try {
+      return decodeURIComponent(candidate);
+    } catch {
+      return candidate;
+    }
+  }
+  try {
+    const pathname = new URL(asset.url).pathname;
+    const parts = pathname.split("/").filter(Boolean);
+    return decodeURIComponent(parts[parts.length - 1] || asset.url);
+  } catch {
+    return asset.url;
+  }
+};
+
+const renderTokenChip = (token) => {
+  const gloss = tokenGloss(token);
+  if (gloss) {
+    return `<span class="token-chip" title="${escapeHtml(token)}"><em>${escapeHtml(gloss)}</em><code>${escapeHtml(token)}</code></span>`;
+  }
+  return `<span class="token-chip"><code>${escapeHtml(token)}</code></span>`;
+};
+
 const renderSummary = () => {
   const { summary, helper, pageUrl } = state.scan;
-  const { saved } = computeAggregateSavings(state.scan.assets);
+  const listed = summary.cloudinary + summary.customOrigin;
+  const saved = computeAggregateSavings(listedAssets());
+  const anyMeasured = listedAssets().some((asset) => hasResolvedSize(asset.url));
+  const savingsValue = saved
+    ? formatBytes(saved)
+    : (anyMeasured ? "—" : "—");
+  const savingsCaption = saved
+    ? "Across items you’ve opened"
+    : "Open an item’s details to measure";
+
+  els.scannedPage.hidden = false;
+  els.scannedPage.innerHTML = `Scanned <a href="${escapeHtml(pageUrl)}" target="_blank" rel="noreferrer" title="${escapeHtml(pageUrl)}">${escapeHtml(pageUrl)}</a>`;
+
+  const themes = summary.themes || [];
+  const themesHtml = themes.length
+    ? `<ul class="opportunity-list">${themes.map((theme) => `
+        <li>
+          <strong>${escapeHtml(theme.label)}</strong>
+          <span>${theme.count} item${theme.count === 1 ? "" : "s"} · ${escapeHtml(impactLabel(theme.impact))}</span>
+        </li>`).join("")}</ul>`
+    : `<p class="opportunity-empty">No major improvement themes stood out.</p>`;
+
   els.summary.innerHTML = `
-    <div class="summary-stat"><span>Page</span><strong title="${pageUrl}">${new URL(pageUrl).hostname}</strong></div>
-    <div class="summary-stat"><span>Assets</span><strong>${summary.total}</strong></div>
-    <div class="summary-stat"><span>Cloudinary</span><strong>${summary.cloudinary}</strong></div>
-    <div class="summary-stat"><span>Custom origin</span><strong>${summary.customOrigin}</strong></div>
-    <div class="summary-stat"><span>Not Cloudinary</span><strong>${summary.other}</strong></div>
-    <div class="summary-stat"><span>Issues</span><strong>${summary.issueCount}</strong></div>
-    <div class="summary-stat"><span>Potential savings</span><strong>${saved ? formatBytes(saved) : "—"}</strong></div>
-    <div class="summary-stat"><span>Helpers</span><strong>${helper.status}</strong></div>
+    <div class="summary-narrative">
+      <h4>Walkthrough summary</h4>
+      <p>${escapeHtml(summary.narrative || "")}</p>
+    </div>
+    <div class="summary-stat">
+      <span>In this list</span>
+      <strong>${listed}</strong>
+      <p class="summary-caption">Cloudinary images &amp; videos shown below</p>
+    </div>
+    <div class="summary-stat">
+      <span>Already looking good</span>
+      <strong>${summary.winsCount ?? 0}</strong>
+      <p class="summary-caption">No urgent fixes on these items</p>
+    </div>
+    <div class="summary-stat">
+      <span>Cloudinary</span>
+      <strong>${summary.cloudinary}</strong>
+      <p class="summary-caption">Served from cloudinary.com</p>
+    </div>
+    <div class="summary-stat">
+      <span>Cloudinary (your domain)</span>
+      <strong>${summary.customOrigin}</strong>
+      <p class="summary-caption">Cloudinary on a custom domain</p>
+    </div>
+    <div class="summary-stat">
+      <span>Not Cloudinary</span>
+      <strong>${summary.other}</strong>
+      <p class="summary-caption">Counted here, not listed below</p>
+    </div>
+    <div class="summary-stat">
+      <span>Recommendations</span>
+      <strong>${summary.issueCount}</strong>
+      <p class="summary-caption">Suggested improvements found</p>
+    </div>
+    <div class="summary-stat">
+      <span>Possible savings</span>
+      <strong>${escapeHtml(savingsValue)}</strong>
+      <p class="summary-caption">${savingsCaption}</p>
+    </div>
+    <div class="summary-stat summary-stat-wide">
+      <span>Cloudinary page tools</span>
+      <strong>${escapeHtml(helperStatusLabel(helper.status))}</strong>
+      <p class="summary-caption">${escapeHtml(helper.evidence || "Whether the page loads Cloudinary’s browser tools.")}</p>
+    </div>
+    <div class="summary-opportunities">
+      <h4>Top opportunities</h4>
+      ${themesHtml}
+    </div>
   `;
 };
 
 const thumbHtml = (asset) => {
   if (asset.mediaType === "video") {
-    return `<div class="asset-thumb is-video" aria-hidden="true">VIDEO</div>`;
+    return `<div class="asset-thumb is-video" aria-hidden="true">Video</div>`;
   }
-  if (asset.classification === "data") {
-    return `<div class="asset-thumb is-missing" aria-hidden="true">DATA</div>`;
+  return `<img class="asset-thumb" src="${escapeHtml(asset.url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'asset-thumb is-missing',textContent:'No preview',title:'Preview unavailable'}));">`;
+};
+
+const updateListSelection = () => {
+  const selected = state.selectedId || "";
+  els.list.querySelectorAll(".asset-row").forEach((row) => {
+    const id = safeDecodeURIComponent(row.dataset.id || "");
+    row.classList.toggle("is-selected", id === selected);
+  });
+};
+
+const openAssetDetails = async (url, { scroll = false } = {}) => {
+  state.selectedId = url;
+  updateListSelection();
+  await renderDetail();
+  if (scroll) {
+    els.detail.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
-  return `<img class="asset-thumb" src="${asset.url}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('is-missing');this.replaceWith(Object.assign(document.createElement('div'),{className:'asset-thumb is-missing',textContent:'N/A'}));">`;
 };
 
 const renderList = () => {
-  const assets = filteredAssets();
-  if (!assets.length) {
-    els.list.innerHTML = `<p class="detail-empty">No assets match this filter.</p>`;
+  const listed = listedAssets();
+  const { assets, total, totalPages, start, end } = pagedAssets();
+
+  if (!listed.length) {
+    els.list.innerHTML = `<p class="detail-empty">No Cloudinary images or videos on this page. Other media are counted in the overview above.</p>`;
+    if (els.pagination) els.pagination.hidden = true;
     return;
   }
 
+  if (!total) {
+    els.list.innerHTML = `<p class="detail-empty">No items match this filter.</p>`;
+    if (els.pagination) els.pagination.hidden = true;
+    return;
+  }
+
+  renderPagination({ total, totalPages, start, end });
+
   els.list.innerHTML = assets.map((asset, index) => {
-    const originalUrl = asset.analysis.originalUrl || asset.url;
-    const optimizedUrl = asset.analysis.suggestedUrl;
-    const current = sizeLabel(sizeFor(asset.url));
-    const original = sizeLabel(sizeFor(originalUrl));
-    const optimized = optimizedUrl ? sizeLabel(sizeFor(optimizedUrl)) : "—";
-    const savings = formatSavings(bytesOf(sizeFor(asset.url)), bytesOf(sizeFor(optimizedUrl)));
-    const severity = worstSeverity(asset.analysis.findings);
+    const findings = asset.analysis.findings;
+    const status = assetStatusLabel(findings);
     const selected = assetKey(asset) === state.selectedId ? "is-selected" : "";
+    const name = assetDisplayName(asset);
     return `
-      <button type="button" class="asset-row ${selected}" data-id="${encodeURIComponent(asset.url)}" style="animation-delay:${Math.min(index, 12) * 30}ms">
+      <div class="asset-row ${selected}" data-id="${encodeURIComponent(asset.url)}" style="animation-delay:${Math.min(index, 12) * 30}ms">
         ${thumbHtml(asset)}
         <div class="asset-meta">
           <div class="asset-meta-top">
             <span class="badge ${badgeClass(asset.classification)}">${classificationLabel(asset.classification)}</span>
-            <span class="badge badge-type">${asset.mediaType}</span>
-            ${severity ? `<span class="badge badge-${severity}">${severity}</span>` : ""}
+            <span class="badge badge-type">${escapeHtml(asset.mediaType)}</span>
+            <span class="badge ${assetStatusClass(findings)}">${escapeHtml(status)}</span>
           </div>
-          <p class="asset-url" title="${asset.url}">${asset.url}</p>
-          <div class="asset-sizes">
-            <span>Original <b>${original}</b></span>
-            <span>Current <b>${current}</b></span>
-            <span>Optimized <b>${optimized}</b>${optimizedUrl && savings !== "—" ? ` · ${savings}` : ""}</span>
-          </div>
+          <p class="asset-url" title="${escapeHtml(asset.url)}">${escapeHtml(name)}</p>
         </div>
-      </button>
+        <button type="button" class="ghost-button more-details-button" data-details="${encodeURIComponent(asset.url)}">More details</button>
+      </div>
     `;
   }).join("");
 
   els.list.querySelectorAll(".asset-row").forEach((row) => {
-    row.addEventListener("click", () => {
-      state.selectedId = safeDecodeURIComponent(row.dataset.id);
-      renderList();
-      renderDetail();
+    row.addEventListener("click", (event) => {
+      if (event.target.closest(".more-details-button")) return;
+      openAssetDetails(safeDecodeURIComponent(row.dataset.id));
+    });
+  });
+
+  els.list.querySelectorAll(".more-details-button").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openAssetDetails(safeDecodeURIComponent(button.dataset.details), { scroll: true });
     });
   });
 };
 
-const renderDetail = () => {
-  const asset = (state.scan?.assets || []).find((item) => assetKey(item) === state.selectedId);
-  if (!asset) {
-    els.detail.innerHTML = `<p class="detail-empty">Select an asset to inspect transformations, findings, and sizes.</p>`;
-    return;
-  }
+const collectAssetMeasureTargets = (asset) => {
+  const urls = [asset.url];
+  if (asset.analysis.originalUrl) urls.push(asset.analysis.originalUrl);
+  if (asset.analysis.suggestedUrl) urls.push(asset.analysis.suggestedUrl);
+  return [...new Set(urls.filter(Boolean))];
+};
 
+const measureAssetSizes = async (asset) => {
+  const allTargets = collectAssetMeasureTargets(asset);
+  const targets = allTargets.filter((url) => !hasResolvedSize(url));
+  if (!targets.length) return;
+  state.measuringDetail = true;
+  const results = await measureUrlsInBatches(targets, {
+    concurrency: 3,
+    cache: state.sizes
+  });
+  results.forEach((result, url) => {
+    state.sizes.set(url, result);
+  });
+  state.measuringDetail = false;
+};
+
+const renderDetailShell = (asset, { measuring = false } = {}) => {
   const originalUrl = asset.analysis.originalUrl || asset.url;
   const optimizedUrl = asset.analysis.suggestedUrl;
   const tokens = asset.analysis.parsed?.tokens || [];
-  const findings = asset.analysis.findings || [];
+  const findings = sortFindingsForWalkthrough(asset.analysis.findings || []);
+  const name = assetDisplayName(asset);
+  const delivery = deliveryTypeLabel(asset.deliveryType);
   const preview = asset.mediaType === "video"
-    ? `<div class="asset-thumb is-video" style="width:100%;height:160px">VIDEO</div>`
-    : `<img class="detail-preview" src="${asset.url}" alt="" referrerpolicy="no-referrer">`;
+    ? `<div class="asset-thumb is-video detail-preview-placeholder">Video</div>`
+    : `<img class="detail-preview" src="${escapeHtml(asset.url)}" alt="" referrerpolicy="no-referrer" title="${escapeHtml(asset.url)}">`;
+
+  const sizeStatus = measuring
+    ? `<p class="size-status is-busy">Measuring sizes…</p>`
+    : "";
 
   els.detail.innerHTML = `
     ${preview}
-    <p class="detail-title">${asset.url}</p>
+    <p class="detail-title" title="${escapeHtml(name)}">${escapeHtml(name)}</p>
+    <p class="detail-url-row">
+      <span class="detail-url" title="${escapeHtml(asset.url)}">${escapeHtml(asset.url)}</span>
+      <button type="button" class="ghost-button" id="copy-full-url">Copy full URL</button>
+    </p>
     <div class="asset-meta-top">
       <span class="badge ${badgeClass(asset.classification)}">${classificationLabel(asset.classification)}</span>
-      <span class="badge badge-type">${asset.mediaType}</span>
-      ${asset.cloudName ? `<span class="badge badge-type">cloud: ${asset.cloudName}</span>` : ""}
-      ${asset.deliveryType ? `<span class="badge badge-type">${asset.deliveryType}</span>` : ""}
+      <span class="badge badge-type">${escapeHtml(asset.mediaType)}</span>
+      <span class="badge ${assetStatusClass(findings)}">${escapeHtml(assetStatusLabel(findings))}</span>
+      ${asset.cloudName ? `<span class="badge badge-type">Account: ${escapeHtml(asset.cloudName)}</span>` : ""}
+      ${delivery ? `<span class="badge badge-type">${escapeHtml(delivery)}</span>` : ""}
     </div>
+    ${sizeStatus}
+    <p class="size-legend">Full original is the unoptimized file. On the page now is what visitors download. With suggested fixes is this tool’s recommended link.</p>
     <div class="size-grid">
       <div class="size-cell">
-        <span>Original</span>
-        <strong>${sizeLabel(sizeFor(originalUrl))}</strong>
+        <span>Full original</span>
+        <strong>${measuring && !sizeFor(originalUrl) ? "…" : sizeLabel(sizeFor(originalUrl))}</strong>
       </div>
       <div class="size-cell">
-        <span>Current</span>
-        <strong>${sizeLabel(sizeFor(asset.url))}</strong>
+        <span>On the page now</span>
+        <strong>${measuring && !sizeFor(asset.url) ? "…" : sizeLabel(sizeFor(asset.url))}</strong>
       </div>
       <div class="size-cell">
-        <span>Optimized</span>
-        <strong>${optimizedUrl ? sizeLabel(sizeFor(optimizedUrl)) : "—"}</strong>
-        ${optimizedUrl ? `<em>${formatSavings(bytesOf(sizeFor(asset.url)), bytesOf(sizeFor(optimizedUrl)))}</em>` : ""}
+        <span>With suggested fixes</span>
+        <strong>${!optimizedUrl ? "—" : (measuring && !sizeFor(optimizedUrl) ? "…" : sizeLabel(sizeFor(optimizedUrl)))}</strong>
+        ${optimizedUrl && !measuring ? `<em>${formatSavings(bytesOf(sizeFor(asset.url)), bytesOf(sizeFor(optimizedUrl)))}</em>` : ""}
       </div>
     </div>
-    <h3>Transformations</h3>
-    <div class="transform-chips">
-      ${tokens.length ? tokens.map((token) => `<span>${token}</span>`).join("") : "<span>None</span>"}
-    </div>
-    <h3>Findings</h3>
+    <h3>Recommendations</h3>
     <ul class="findings-list">
-      ${findings.length ? findings.map((finding) => `
+      ${findings.length ? findings.map((item) => `
         <li>
-          <span class="badge badge-${finding.severity}">${finding.severity}</span>
-          ${finding.message}
-          ${finding.docsUrl ? `<div><a href="${finding.docsUrl}" target="_blank" rel="noreferrer">Docs ↗</a></div>` : ""}
+          <div class="finding-header">
+            <span class="badge badge-${item.severity}">${escapeHtml(severityLabel(item.severity))}</span>
+            ${item.impact ? `<span class="badge badge-impact">${escapeHtml(impactLabel(item.impact))}</span>` : ""}
+            <strong class="finding-title">${escapeHtml(item.title || item.message)}</strong>
+          </div>
+          ${item.why ? `<p class="finding-why"><span>Why this matters</span> ${escapeHtml(item.why)}</p>` : ""}
+          ${item.action ? `<p class="finding-action"><span>What to do</span> ${escapeHtml(item.action)}</p>` : ""}
+          ${item.fixOwner ? `<p class="finding-owner"><span>Who can usually fix this</span> ${escapeHtml(fixOwnerLabel(item.fixOwner))}</p>` : ""}
+          ${item.docsUrl ? `<div><a href="${escapeHtml(item.docsUrl)}" target="_blank" rel="noreferrer">Learn more in Cloudinary docs</a></div>` : ""}
         </li>
       `).join("") : "<li>No issues detected for this asset.</li>"}
     </ul>
     ${optimizedUrl ? `
       <div class="suggested-box">
-        <strong>Suggested delivery URL</strong>
-        <code id="suggested-url">${optimizedUrl}</code>
+        <strong>Suggested optimized link</strong>
+        <p class="suggested-intro">For your developer / implementation — built from the suggestions above.</p>
+        <code id="suggested-url">${escapeHtml(optimizedUrl)}</code>
         <button type="button" class="ghost-button" id="copy-suggested">Copy URL</button>
       </div>
     ` : ""}
+    <h3>Delivery settings</h3>
+    <p class="settings-note">These are Cloudinary URL settings on this link.</p>
+    <div class="transform-chips">
+      ${tokens.length ? tokens.map((token) => renderTokenChip(token)).join("") : "<span>None</span>"}
+    </div>
   `;
+
+  document.getElementById("copy-full-url")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    try {
+      await navigator.clipboard.writeText(asset.url);
+      button.textContent = "Copied";
+      setTimeout(() => { button.textContent = "Copy full URL"; }, 1200);
+    } catch {
+      button.textContent = "Copy failed";
+    }
+  });
 
   const copyButton = document.getElementById("copy-suggested");
   copyButton?.addEventListener("click", async () => {
@@ -251,40 +630,32 @@ const renderDetail = () => {
   });
 };
 
-const refreshViews = () => {
+const renderDetail = async () => {
+  const asset = listedAssets().find((item) => assetKey(item) === state.selectedId);
+  if (!asset) {
+    els.detail.innerHTML = `<p class="detail-empty">Open More details to see file sizes and suggested improvements.</p>`;
+    return;
+  }
+
+  const needsMeasure = collectAssetMeasureTargets(asset).some((url) => !hasResolvedSize(url));
+  renderDetailShell(asset, { measuring: needsMeasure });
+  if (!needsMeasure) {
+    renderSummary();
+    return;
+  }
+
+  await measureAssetSizes(asset);
+  if (state.selectedId !== assetKey(asset)) return;
+  renderDetailShell(asset, { measuring: false });
+  renderSummary();
+};
+
+const refreshViews = async () => {
   if (!state.scan) return;
   els.results.hidden = false;
   renderSummary();
   renderList();
-  renderDetail();
-};
-
-const collectMeasureTargets = (assets) => {
-  const urls = [];
-  assets.forEach((asset) => {
-    if (asset.classification === "data") return;
-    urls.push(asset.url);
-    if (asset.analysis.originalUrl) urls.push(asset.analysis.originalUrl);
-    if (asset.analysis.suggestedUrl) urls.push(asset.analysis.suggestedUrl);
-  });
-  return urls;
-};
-
-const measureSizes = async (assets) => {
-  state.measuring = true;
-  const targets = collectMeasureTargets(assets);
-  setStatus(`Measuring file sizes (0/${targets.length})…`, true);
-  await measureUrlsInBatches(targets, {
-    concurrency: 4,
-    cache: state.sizes,
-    onProgress: ({ completed, total }) => {
-      setStatus(`Measuring file sizes (${completed}/${total})…`, true);
-      if (completed === total || completed % 4 === 0) refreshViews();
-    }
-  });
-  state.measuring = false;
-  setStatus(`Scan complete · ${assets.length} assets · sizes measured`);
-  refreshViews();
+  await renderDetail();
 };
 
 const runScan = async (rawUrl) => {
@@ -294,22 +665,28 @@ const runScan = async (rawUrl) => {
   state.scan = null;
   state.selectedId = null;
   state.sizes = new Map();
+  state.page = 1;
   els.results.hidden = true;
+  els.scannedPage.hidden = true;
   els.button.disabled = true;
-  setStatus("Starting scan…", true);
+  setStatus("Warming up the scanner…", true, { step: "lookup" });
 
   try {
     const result = await scanPage(rawUrl, {
       signal: state.abortController.signal,
-      onStatus: (message) => setStatus(message, true)
+      onStatus: (message, meta = {}) => setStatus(message, true, meta)
     });
     state.scan = result;
-    if (result.assets[0]) state.selectedId = result.assets[0].url;
+    const listed = result.assets.filter(isListedAsset);
+    state.selectedId = null;
     history.replaceState({}, "", replaceAnalyzerQuery(window.location, { scan: result.requestedUrl }));
-    refreshViews();
-    await measureSizes(result.assets);
+    setStatus(`Scan complete · ${listed.length} Cloudinary image(s)/video(s) in the list · ${result.summary.other} from other sources`);
+    await refreshViews();
   } catch (error) {
-    if (error.name === "AbortError") return;
+    if (error.name === "AbortError") {
+      hideWaitPanel();
+      return;
+    }
     setStatus("");
     setError(error.message || "Scan failed.");
   } finally {
@@ -327,8 +704,34 @@ document.querySelectorAll(".filter-chip").forEach((chip) => {
     document.querySelectorAll(".filter-chip").forEach((node) => node.classList.remove("is-active"));
     chip.classList.add("is-active");
     state.filter = chip.dataset.filter;
+    state.page = 1;
     renderList();
   });
+});
+
+els.pageSize?.addEventListener("change", () => {
+  state.pageSize = getPageSize();
+  state.page = 1;
+  renderList();
+});
+
+els.pagePrevious?.addEventListener("click", () => {
+  state.page = clampPage(state.page - 1, getTotalPages(filteredAssets().length));
+  renderList();
+  els.list.scrollTo({ top: 0, behavior: "smooth" });
+});
+
+els.pageNext?.addEventListener("click", () => {
+  state.page = clampPage(state.page + 1, getTotalPages(filteredAssets().length));
+  renderList();
+  els.list.scrollTo({ top: 0, behavior: "smooth" });
+});
+
+els.pageInput?.addEventListener("change", () => {
+  const totalPages = getTotalPages(filteredAssets().length);
+  state.page = clampPage(Number(els.pageInput.value) || 1, totalPages);
+  renderList();
+  els.list.scrollTo({ top: 0, behavior: "smooth" });
 });
 
 const downloadBlob = (filename, content, type) => {
@@ -341,28 +744,64 @@ const downloadBlob = (filename, content, type) => {
   URL.revokeObjectURL(url);
 };
 
-const exportRows = () => filteredAssets().map((asset) => {
-  const originalUrl = asset.analysis.originalUrl || asset.url;
-  const optimizedUrl = asset.analysis.suggestedUrl || "";
-  return {
-    url: asset.url,
-    mediaType: asset.mediaType,
-    classification: asset.classification,
-    hostname: asset.hostname,
-    transforms: asset.transformSummary,
-    findings: asset.analysis.findings.map((finding) => `${finding.severity}:${finding.code}`).join("|"),
-    suggestedUrl: optimizedUrl,
-    originalBytes: bytesOf(sizeFor(originalUrl)) || null,
-    currentBytes: bytesOf(sizeFor(asset.url)) || null,
-    optimizedBytes: optimizedUrl ? (bytesOf(sizeFor(optimizedUrl)) || null) : null
-  };
-});
+const exportRows = () => {
+  const rows = [];
+  filteredAssets().forEach((asset) => {
+    const originalUrl = asset.analysis.originalUrl || asset.url;
+    const optimizedUrl = asset.analysis.suggestedUrl || "";
+    const findings = sortFindingsForWalkthrough(asset.analysis.findings || []);
+    const actionable = findings.filter((f) => f.severity === "error" || f.severity === "warning");
+    const list = actionable.length ? actionable : (findings.length ? [findings[0]] : [null]);
+    list.forEach((finding) => {
+      rows.push({
+        url: asset.url,
+        mediaType: asset.mediaType,
+        classification: asset.classification,
+        hostname: asset.hostname,
+        transforms: asset.transformSummary,
+        severity: finding?.severity || "",
+        impact: finding?.impact || "",
+        findingTitle: finding?.title || "",
+        why: finding?.why || "",
+        action: finding?.action || "",
+        fixOwner: finding ? fixOwnerLabel(finding.fixOwner) : "",
+        findings: findings.map((item) => `${severityLabel(item.severity)}: ${item.title}`).join(" | "),
+        suggestedUrl: optimizedUrl,
+        originalBytes: bytesOf(sizeFor(originalUrl)) || null,
+        currentBytes: bytesOf(sizeFor(asset.url)) || null,
+        optimizedBytes: optimizedUrl ? (bytesOf(sizeFor(optimizedUrl)) || null) : null
+      });
+    });
+  });
+  return rows;
+};
 
 els.exportJson.addEventListener("click", () => {
   if (!state.scan) return;
   downloadBlob(
     "cloudinary-media-analyzer.json",
-    JSON.stringify({ pageUrl: state.scan.pageUrl, exportedAt: new Date().toISOString(), assets: exportRows() }, null, 2),
+    JSON.stringify({
+      pageUrl: state.scan.pageUrl,
+      narrative: state.scan.summary.narrative,
+      themes: state.scan.summary.themes,
+      winsCount: state.scan.summary.winsCount,
+      nonCloudinaryCount: state.scan.summary.other,
+      exportedAt: new Date().toISOString(),
+      assets: filteredAssets().map((asset) => ({
+        url: asset.url,
+        mediaType: asset.mediaType,
+        classification: asset.classification,
+        hostname: asset.hostname,
+        transforms: asset.transformSummary,
+        findings: asset.analysis.findings,
+        suggestedUrl: asset.analysis.suggestedUrl || "",
+        originalBytes: bytesOf(sizeFor(asset.analysis.originalUrl || asset.url)) || null,
+        currentBytes: bytesOf(sizeFor(asset.url)) || null,
+        optimizedBytes: asset.analysis.suggestedUrl
+          ? (bytesOf(sizeFor(asset.analysis.suggestedUrl)) || null)
+          : null
+      }))
+    }, null, 2),
     "application/json"
   );
 });
@@ -371,8 +810,9 @@ els.exportCsv.addEventListener("click", () => {
   if (!state.scan) return;
   const rows = exportRows();
   const headers = Object.keys(rows[0] || {
-    url: "", mediaType: "", classification: "", hostname: "", transforms: "", findings: "",
-    suggestedUrl: "", originalBytes: "", currentBytes: "", optimizedBytes: ""
+    url: "", mediaType: "", classification: "", hostname: "", transforms: "",
+    severity: "", impact: "", findingTitle: "", why: "", action: "", fixOwner: "",
+    findings: "", suggestedUrl: "", originalBytes: "", currentBytes: "", optimizedBytes: ""
   });
   const escape = (value) => `"${String(value ?? "").replaceAll('"', '""')}"`;
   const csv = [
@@ -380,6 +820,16 @@ els.exportCsv.addEventListener("click", () => {
     ...rows.map((row) => headers.map((key) => escape(row[key])).join(","))
   ].join("\n");
   downloadBlob("cloudinary-media-analyzer.csv", csv, "text/csv");
+});
+
+els.exportSummary?.addEventListener("click", () => {
+  if (!state.scan) return;
+  const text = buildCustomerSummaryText({
+    pageUrl: state.scan.pageUrl,
+    summary: state.scan.summary,
+    assets: listedAssets()
+  });
+  downloadBlob("cloudinary-media-analyzer-summary.txt", text, "text/plain");
 });
 
 const boot = () => {
