@@ -94,7 +94,7 @@
       <div class="results-toolbar">
         <h2>Results</h2>
         <div class="toolbar-actions">
-          <button type="button" class="ghost-button" id="export-summary">Export customer summary</button>
+          <button type="button" class="ghost-button" id="export-summary">Export customer summary (HTML)</button>
           <button type="button" class="ghost-button" id="export-csv">Export CSV</button>
           <button type="button" class="ghost-button" id="export-json">Export for developers (JSON)</button>
         </div>
@@ -104,27 +104,36 @@
       <h3 class="overview-heading">Scan overview</h3>
       <div class="summary-strip" id="summary-strip" aria-live="polite"></div>
 
-      <div class="filter-row" role="group" aria-label="Filter assets">
-        <button type="button" class="filter-chip is-active" data-filter="all">All in list</button>
-        <button type="button" class="filter-chip" data-filter="image">Images</button>
-        <button type="button" class="filter-chip" data-filter="video">Videos</button>
-        <button type="button" class="filter-chip" data-filter="cloudinary">Cloudinary</button>
-        <button type="button" class="filter-chip" data-filter="custom_origin">Cloudinary (your domain)</button>
-        <button type="button" class="filter-chip" data-filter="recommendations">Needs improvement</button>
-        <p class="filter-legend">Needs attention = fix soon · Needs improvement = recommended · Note = FYI</p>
-        <label class="page-size-label" for="page-size">
-          Rows per page
-          <select id="page-size">
-            <option value="5">5</option>
-            <option value="10" selected>10</option>
-            <option value="25">25</option>
-            <option value="50">50</option>
-          </select>
-        </label>
-      </div>
-
       <div class="results-layout">
+        <aside class="asset-detail" id="asset-detail" aria-live="polite">
+          <p class="detail-empty">Select an item from the list to see file sizes and suggested improvements.</p>
+        </aside>
         <div class="list-column">
+          <div class="list-filters">
+            <div class="filter-row filter-row-primary" role="group" aria-label="Source filter">
+              <button type="button" class="filter-chip" data-filter="all">All</button>
+              <button type="button" class="filter-chip is-active" data-filter="cloudinary">Cloudinary</button>
+              <button type="button" class="filter-chip" data-filter="custom_origin">Cloudinary (your domain)</button>
+              <button type="button" class="filter-chip" data-filter="other">Not Cloudinary</button>
+              <button type="button" class="filter-chip" data-filter="recommendations">Needs improvement</button>
+            </div>
+            <div class="filter-row filter-row-media" role="group" aria-label="Media type filter">
+              <span class="filter-tier-label">Type</span>
+              <button type="button" class="filter-chip is-active" data-media-filter="all">All types</button>
+              <button type="button" class="filter-chip" data-media-filter="image">Images</button>
+              <button type="button" class="filter-chip" data-media-filter="video">Videos</button>
+              <label class="page-size-label" for="page-size">
+                Rows
+                <select id="page-size">
+                  <option value="5">5</option>
+                  <option value="10" selected>10</option>
+                  <option value="25">25</option>
+                  <option value="50">50</option>
+                </select>
+              </label>
+            </div>
+            <p class="filter-legend">Needs attention = fix soon · Needs improvement = recommended · Note = FYI. Not Cloudinary items are preview-only.</p>
+          </div>
           <div class="asset-list" id="asset-list"></div>
           <nav id="results-pagination" class="results-pagination" aria-label="Asset list pages" hidden>
             <button type="button" class="ghost-button" id="page-previous">← Previous</button>
@@ -136,16 +145,13 @@
             <button type="button" class="ghost-button" id="page-next">Next →</button>
           </nav>
         </div>
-        <aside class="asset-detail" id="asset-detail" aria-live="polite">
-          <p class="detail-empty">Open More details to see file sizes and suggested improvements.</p>
-        </aside>
       </div>
     </section>
 
     <section class="about" id="about">
       <h2>About this demo</h2>
       <p>Unofficial community demo—not an official Cloudinary product. Results are based on what’s publicly visible in the page’s HTML and image/video links—not a full site crawl.</p>
-      <p>The list shows Cloudinary images and videos only (including those served from your own domain). Other media are counted in the overview. Open <strong>More details</strong> to measure file sizes and see suggested improvements.</p>
+      <p>The list includes Cloudinary assets (including those on your own domain) and other media for reference. Optimization analysis runs on Cloudinary deliveries only; other assets are preview-only. The first item opens automatically after a scan.</p>
     </section>
   </main>
 

@@ -5,7 +5,7 @@ import {
   tokenGloss
 } from "./lib/detect.js";
 import { parseAnalyzerQuery, replaceAnalyzerQuery, safeDecodeURIComponent } from "./lib/deep-links.js";
-import { formatBytes, formatSavings, measureUrlsInBatches } from "./lib/measurements.js";
+import { formatBytes, formatDimensions, formatSavings, measureUrlsInBatches } from "./lib/measurements.js";
 import {
   buildCustomerSummaryText,
   fixOwnerLabel,
@@ -13,14 +13,25 @@ import {
   sortFindingsForWalkthrough
 } from "./lib/recommendations.js";
 import { scanPage } from "./lib/scanner.js";
+import { numericHeightFromTokens, numericWidthFromTokens } from "./lib/parse-url.js";
+import {
+  buildOriginalDerivedComparison,
+  buildTransformationSequences,
+  extractColorPalette,
+  formatDimWithAspect,
+  parsePublicIdMeta,
+  resolveAssetFormat
+} from "./lib/detail-analysis.js";
 
 const PAGE_SIZE_OPTIONS = [5, 10, 25, 50];
 const DEFAULT_PAGE_SIZE = 10;
 
 const state = {
   scan: null,
-  filter: "all",
+  filter: "cloudinary",
+  mediaFilter: "all",
   selectedId: null,
+  detailTab: "summary",
   sizes: new Map(),
   measuringDetail: false,
   abortController: null,
@@ -190,23 +201,30 @@ const setError = (message) => {
 
 const assetKey = (asset) => asset.url;
 
-const isListedAsset = (asset) =>
+const isAnalyzedAsset = (asset) =>
   asset.classification === "cloudinary" || asset.classification === "custom_origin";
+
+const isListedAsset = (asset) =>
+  isAnalyzedAsset(asset) || asset.classification === "other";
 
 const listedAssets = () => (state.scan?.assets || []).filter(isListedAsset);
 
+const analyzedAssets = () => listedAssets().filter(isAnalyzedAsset);
+
 const filteredAssets = () => {
-  const assets = listedAssets();
-  if (state.filter === "all") return assets;
-  if (state.filter === "image" || state.filter === "video") {
-    return assets.filter((asset) => asset.mediaType === state.filter);
-  }
+  let assets = listedAssets();
   if (state.filter === "recommendations") {
-    return assets.filter((asset) =>
-      asset.analysis.findings.some((finding) => finding.severity === "error" || finding.severity === "warning")
+    assets = assets.filter((asset) =>
+      isAnalyzedAsset(asset)
+      && asset.analysis.findings.some((finding) => finding.severity === "error" || finding.severity === "warning")
     );
+  } else if (state.filter !== "all") {
+    assets = assets.filter((asset) => asset.classification === state.filter);
   }
-  return assets.filter((asset) => asset.classification === state.filter);
+  if (state.mediaFilter === "image" || state.mediaFilter === "video") {
+    assets = assets.filter((asset) => asset.mediaType === state.mediaFilter);
+  }
+  return assets;
 };
 
 const getPageSize = () => {
@@ -269,6 +287,42 @@ const hasResolvedSize = (url) => {
 };
 
 const bytesOf = (entry) => (entry && !entry.unavailable ? entry.bytes : 0);
+
+const dimsOf = (entry) => {
+  if (!entry) return { width: 0, height: 0 };
+  return {
+    width: Number(entry.width) || 0,
+    height: Number(entry.height) || 0
+  };
+};
+
+const dimensionLabel = (entry, { measuring = false } = {}) => {
+  if (measuring && !entry) return "…";
+  if (!entry) return "—";
+  const { width, height } = dimsOf(entry);
+  if (!width && !height) return "—";
+  return formatDimensions(width, height);
+};
+
+const derivedDimensionLabel = (asset, servedEntry, { measuring = false } = {}) => {
+  const tokens = asset.analysis?.parsed?.tokens || [];
+  const tokenW = numericWidthFromTokens(tokens);
+  const tokenH = numericHeightFromTokens(tokens);
+  if (tokenW || tokenH) {
+    if (tokenW && tokenH) return formatDimensions(tokenW, tokenH);
+    const served = dimsOf(servedEntry);
+    if (tokenW && served.width && served.height) {
+      const height = Math.round(tokenW * (served.height / served.width));
+      return formatDimensions(tokenW, height);
+    }
+    if (tokenH && served.width && served.height) {
+      const width = Math.round(tokenH * (served.width / served.height));
+      return formatDimensions(width, tokenH);
+    }
+    return formatDimensions(tokenW, tokenH);
+  }
+  return dimensionLabel(servedEntry, { measuring });
+};
 
 const computeAggregateSavings = (assets) => {
   let saved = 0;
@@ -357,8 +411,8 @@ const renderTokenChip = (token) => {
 const renderSummary = () => {
   const { summary, helper, pageUrl } = state.scan;
   const listed = summary.cloudinary + summary.customOrigin;
-  const saved = computeAggregateSavings(listedAssets());
-  const anyMeasured = listedAssets().some((asset) => hasResolvedSize(asset.url));
+  const saved = computeAggregateSavings(analyzedAssets());
+  const anyMeasured = analyzedAssets().some((asset) => hasResolvedSize(asset.url));
   const savingsValue = saved
     ? formatBytes(saved)
     : (anyMeasured ? "—" : "—");
@@ -377,6 +431,22 @@ const renderSummary = () => {
           <span>${theme.count} item${theme.count === 1 ? "" : "s"} · ${escapeHtml(impactLabel(theme.impact))}</span>
         </li>`).join("")}</ul>`
     : `<p class="opportunity-empty">No major improvement themes stood out.</p>`;
+
+  const generalSuggestions = summary.generalSuggestions || [];
+  const generalHtml = generalSuggestions.length
+    ? `<ul class="general-suggestion-list">${generalSuggestions.map((tip) => `
+        <li>
+          <strong>${escapeHtml(tip.title)}</strong>
+          ${tip.impact ? `<span class="general-suggestion-impact">${escapeHtml(impactLabel(tip.impact))}</span>` : ""}
+          ${tip.why ? `<p class="general-suggestion-why">${escapeHtml(tip.why)}</p>` : ""}
+          ${tip.action ? `<p class="general-suggestion-action"><span>What to do:</span> ${escapeHtml(tip.action)}</p>` : ""}
+          ${tip.docsUrl ? `<p class="general-suggestion-docs"><a href="${escapeHtml(tip.docsUrl)}" target="_blank" rel="noreferrer">Cloudinary docs</a></p>` : ""}
+        </li>`).join("")}</ul>`
+    : `<p class="opportunity-empty">No extra account-level suggestions from this page scan.</p>`;
+  const generalOpen = els.summary.querySelector("details.summary-general")?.open ? " open" : "";
+  const generalCountLabel = generalSuggestions.length
+    ? `${generalSuggestions.length} tip${generalSuggestions.length === 1 ? "" : "s"}`
+    : "None";
 
   els.summary.innerHTML = `
     <div class="summary-narrative">
@@ -427,6 +497,14 @@ const renderSummary = () => {
       <h4>Top opportunities</h4>
       ${themesHtml}
     </div>
+    <details class="summary-general"${generalOpen}>
+      <summary class="summary-general-toggle">
+        <h4>General suggestions</h4>
+        <span class="summary-general-count">${escapeHtml(generalCountLabel)}</span>
+      </summary>
+      <p class="summary-general-caption">Account and delivery practices a CSM might recommend—not tied to one asset.</p>
+      ${generalHtml}
+    </details>
   `;
 };
 
@@ -459,13 +537,13 @@ const renderList = () => {
   const { assets, total, totalPages, start, end } = pagedAssets();
 
   if (!listed.length) {
-    els.list.innerHTML = `<p class="detail-empty">No Cloudinary images or videos on this page. Other media are counted in the overview above.</p>`;
+    els.list.innerHTML = `<p class="detail-empty">No images or videos found on this page.</p>`;
     if (els.pagination) els.pagination.hidden = true;
     return;
   }
 
   if (!total) {
-    els.list.innerHTML = `<p class="detail-empty">No items match this filter.</p>`;
+    els.list.innerHTML = `<p class="detail-empty">No items match these filters.</p>`;
     if (els.pagination) els.pagination.hidden = true;
     return;
   }
@@ -473,10 +551,14 @@ const renderList = () => {
   renderPagination({ total, totalPages, start, end });
 
   els.list.innerHTML = assets.map((asset, index) => {
-    const findings = asset.analysis.findings;
-    const status = assetStatusLabel(findings);
+    const findings = asset.analysis.findings || [];
+    const analyzed = isAnalyzedAsset(asset);
+    const statusBadge = analyzed
+      ? `<span class="badge ${assetStatusClass(findings)}">${escapeHtml(assetStatusLabel(findings))}</span>`
+      : `<span class="badge badge-other">Preview only</span>`;
     const selected = assetKey(asset) === state.selectedId ? "is-selected" : "";
     const name = assetDisplayName(asset);
+    const detailsLabel = analyzed ? "More details" : "View";
     return `
       <div class="asset-row ${selected}" data-id="${encodeURIComponent(asset.url)}" style="animation-delay:${Math.min(index, 12) * 30}ms">
         ${thumbHtml(asset)}
@@ -484,11 +566,11 @@ const renderList = () => {
           <div class="asset-meta-top">
             <span class="badge ${badgeClass(asset.classification)}">${classificationLabel(asset.classification)}</span>
             <span class="badge badge-type">${escapeHtml(asset.mediaType)}</span>
-            <span class="badge ${assetStatusClass(findings)}">${escapeHtml(status)}</span>
+            ${statusBadge}
           </div>
           <p class="asset-url" title="${escapeHtml(asset.url)}">${escapeHtml(name)}</p>
         </div>
-        <button type="button" class="ghost-button more-details-button" data-details="${encodeURIComponent(asset.url)}">More details</button>
+        <button type="button" class="ghost-button more-details-button" data-details="${encodeURIComponent(asset.url)}">${detailsLabel}</button>
       </div>
     `;
   }).join("");
@@ -530,89 +612,284 @@ const measureAssetSizes = async (asset) => {
   state.measuringDetail = false;
 };
 
+const bindDetailTabs = () => {
+  els.detail.querySelectorAll("[data-detail-tab]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.detailTab = button.dataset.detailTab;
+      els.detail.querySelectorAll("[data-detail-tab]").forEach((node) => {
+        const active = node.dataset.detailTab === state.detailTab;
+        node.classList.toggle("is-active", active);
+        node.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      els.detail.querySelectorAll("[data-detail-panel]").forEach((panel) => {
+        panel.hidden = panel.dataset.detailPanel !== state.detailTab;
+      });
+    });
+  });
+};
+
+const fillDetailPalette = (asset) => {
+  const host = document.getElementById("detail-palette");
+  if (!host) return;
+  if (asset.mediaType === "video") {
+    host.innerHTML = `<p class="detail-muted">Color palette is available for images.</p>`;
+    return;
+  }
+  const image = document.getElementById("detail-preview-img");
+  if (!image) return;
+  const render = () => {
+    const colors = extractColorPalette(image);
+    host.innerHTML = colors.length
+      ? colors.map((hex) => `
+          <span class="palette-swatch" style="--swatch:${escapeHtml(hex)}" title="${escapeHtml(hex)}">
+            <code>${escapeHtml(hex)}</code>
+          </span>`).join("")
+      : `<p class="detail-muted">Palette unavailable (image blocked canvas sampling).</p>`;
+  };
+  if (image.complete && image.naturalWidth > 0) render();
+  else image.addEventListener("load", render, { once: true });
+};
+
+const renderComparisonRow = (label, row) => `
+  <tr>
+    <th scope="row">${escapeHtml(label)}</th>
+    <td>${escapeHtml(row.original)}</td>
+    <td>${escapeHtml(row.derived)}</td>
+    <td class="${row.improved ? "is-improved" : ""}">${escapeHtml(row.info)}</td>
+  </tr>
+`;
+
 const renderDetailShell = (asset, { measuring = false } = {}) => {
   const originalUrl = asset.analysis.originalUrl || asset.url;
   const optimizedUrl = asset.analysis.suggestedUrl;
-  const tokens = asset.analysis.parsed?.tokens || [];
+  const parsed = asset.analysis.parsed;
+  const tokens = parsed?.tokens || [];
   const findings = sortFindingsForWalkthrough(asset.analysis.findings || []);
   const name = assetDisplayName(asset);
   const delivery = deliveryTypeLabel(asset.deliveryType);
+  const publicMeta = parsePublicIdMeta(parsed);
+  const sequences = buildTransformationSequences(parsed?.transformationSegments || []);
+  const activeTab = ["summary", "transformations", "recommendations"].includes(state.detailTab)
+    ? state.detailTab
+    : "summary";
+  state.detailTab = activeTab;
+
+  const originalEntry = sizeFor(originalUrl);
+  const servedEntry = sizeFor(asset.url);
+  const originalDims = dimsOf(originalEntry);
+  const servedDims = dimsOf(servedEntry);
+  const tokenW = numericWidthFromTokens(tokens);
+  const tokenH = numericHeightFromTokens(tokens);
+  let derivedWidth = tokenW || servedDims.width;
+  let derivedHeight = tokenH || servedDims.height;
+  if (tokenW && !tokenH && servedDims.width && servedDims.height) {
+    derivedHeight = Math.round(tokenW * (servedDims.height / servedDims.width));
+  } else if (tokenH && !tokenW && servedDims.width && servedDims.height) {
+    derivedWidth = Math.round(tokenH * (servedDims.width / servedDims.height));
+  }
+
+  const displayW = asset.htmlContext?.attrWidth || servedDims.width;
+  const displayH = asset.htmlContext?.attrHeight || servedDims.height;
+  const originalFormat = resolveAssetFormat({
+    tokens: [],
+    contentType: originalEntry?.contentType || "",
+    url: originalUrl
+  });
+  const derivedFormat = resolveAssetFormat({
+    tokens,
+    contentType: servedEntry?.contentType || "",
+    url: asset.url
+  });
+  const comparison = buildOriginalDerivedComparison({
+    originalBytes: bytesOf(originalEntry),
+    derivedBytes: bytesOf(servedEntry),
+    originalWidth: originalDims.width,
+    originalHeight: originalDims.height,
+    derivedWidth,
+    derivedHeight,
+    originalFormat,
+    derivedFormat
+  });
+
   const preview = asset.mediaType === "video"
     ? `<div class="asset-thumb is-video detail-preview-placeholder">Video</div>`
-    : `<img class="detail-preview" src="${escapeHtml(asset.url)}" alt="" referrerpolicy="no-referrer" title="${escapeHtml(asset.url)}">`;
+    : `<img id="detail-preview-img" class="detail-preview" src="${escapeHtml(asset.url)}" alt="" crossorigin="anonymous" referrerpolicy="no-referrer" title="${escapeHtml(asset.url)}">`;
 
   const sizeStatus = measuring
     ? `<p class="size-status is-busy">Measuring sizes…</p>`
     : "";
 
+  const valueOrDash = (value, busy = false) => {
+    if (busy) return "…";
+    return value || "—";
+  };
+
   els.detail.innerHTML = `
-    ${preview}
-    <p class="detail-title" title="${escapeHtml(name)}">${escapeHtml(name)}</p>
-    <p class="detail-url-row">
-      <span class="detail-url" title="${escapeHtml(asset.url)}">${escapeHtml(asset.url)}</span>
-      <button type="button" class="ghost-button" id="copy-full-url">Copy full URL</button>
-    </p>
-    <div class="asset-meta-top">
-      <span class="badge ${badgeClass(asset.classification)}">${classificationLabel(asset.classification)}</span>
-      <span class="badge badge-type">${escapeHtml(asset.mediaType)}</span>
-      <span class="badge ${assetStatusClass(findings)}">${escapeHtml(assetStatusLabel(findings))}</span>
-      ${asset.cloudName ? `<span class="badge badge-type">Account: ${escapeHtml(asset.cloudName)}</span>` : ""}
-      ${delivery ? `<span class="badge badge-type">${escapeHtml(delivery)}</span>` : ""}
-    </div>
-    ${sizeStatus}
-    <p class="size-legend">Full original is the unoptimized file. On the page now is what visitors download. With suggested fixes is this tool’s recommended link.</p>
-    <div class="size-grid">
-      <div class="size-cell">
-        <span>Full original</span>
-        <strong>${measuring && !sizeFor(originalUrl) ? "…" : sizeLabel(sizeFor(originalUrl))}</strong>
-      </div>
-      <div class="size-cell">
-        <span>On the page now</span>
-        <strong>${measuring && !sizeFor(asset.url) ? "…" : sizeLabel(sizeFor(asset.url))}</strong>
-      </div>
-      <div class="size-cell">
-        <span>With suggested fixes</span>
-        <strong>${!optimizedUrl ? "—" : (measuring && !sizeFor(optimizedUrl) ? "…" : sizeLabel(sizeFor(optimizedUrl)))}</strong>
-        ${optimizedUrl && !measuring ? `<em>${formatSavings(bytesOf(sizeFor(asset.url)), bytesOf(sizeFor(optimizedUrl)))}</em>` : ""}
+    <div class="detail-header">
+      <p class="detail-title" title="${escapeHtml(name)}">${escapeHtml(name)}</p>
+      <div class="asset-meta-top">
+        <span class="badge ${badgeClass(asset.classification)}">${classificationLabel(asset.classification)}</span>
+        <span class="badge badge-type">${escapeHtml(asset.mediaType)}</span>
+        <span class="badge ${assetStatusClass(findings)}">${escapeHtml(assetStatusLabel(findings))}</span>
+        ${asset.cloudName ? `<span class="badge badge-type">Account: ${escapeHtml(asset.cloudName)}</span>` : ""}
+        ${delivery ? `<span class="badge badge-type">${escapeHtml(delivery)}</span>` : ""}
       </div>
     </div>
-    <h3>Recommendations</h3>
-    <ul class="findings-list">
-      ${findings.length ? findings.map((item) => `
-        <li>
-          <div class="finding-header">
-            <span class="badge badge-${item.severity}">${escapeHtml(severityLabel(item.severity))}</span>
-            ${item.impact ? `<span class="badge badge-impact">${escapeHtml(impactLabel(item.impact))}</span>` : ""}
-            <strong class="finding-title">${escapeHtml(item.title || item.message)}</strong>
-          </div>
-          ${item.why ? `<p class="finding-why"><span>Why this matters</span> ${escapeHtml(item.why)}</p>` : ""}
-          ${item.action ? `<p class="finding-action"><span>What to do</span> ${escapeHtml(item.action)}</p>` : ""}
-          ${item.fixOwner ? `<p class="finding-owner"><span>Who can usually fix this</span> ${escapeHtml(fixOwnerLabel(item.fixOwner))}</p>` : ""}
-          ${item.docsUrl ? `<div><a href="${escapeHtml(item.docsUrl)}" target="_blank" rel="noreferrer">Learn more in Cloudinary docs</a></div>` : ""}
-        </li>
-      `).join("") : "<li>No issues detected for this asset.</li>"}
-    </ul>
-    ${optimizedUrl ? `
-      <div class="suggested-box">
-        <strong>Suggested optimized link</strong>
-        <p class="suggested-intro">For your developer / implementation — built from the suggestions above.</p>
-        <code id="suggested-url">${escapeHtml(optimizedUrl)}</code>
-        <button type="button" class="ghost-button" id="copy-suggested">Copy URL</button>
+
+    <div class="detail-tabs" role="tablist" aria-label="Asset analysis">
+      <button type="button" class="detail-tab ${activeTab === "summary" ? "is-active" : ""}" role="tab" aria-selected="${activeTab === "summary"}" data-detail-tab="summary">Summary</button>
+      <button type="button" class="detail-tab ${activeTab === "transformations" ? "is-active" : ""}" role="tab" aria-selected="${activeTab === "transformations"}" data-detail-tab="transformations">Transformations</button>
+      <button type="button" class="detail-tab ${activeTab === "recommendations" ? "is-active" : ""}" role="tab" aria-selected="${activeTab === "recommendations"}" data-detail-tab="recommendations">Recommendations</button>
+    </div>
+
+    <div class="detail-panel" data-detail-panel="summary" ${activeTab === "summary" ? "" : "hidden"}>
+      <div class="summary-visual">
+        ${preview}
+        <div id="detail-palette" class="palette-grid" aria-label="Color palette">
+          <p class="detail-muted">Sampling colors…</p>
+        </div>
       </div>
-    ` : ""}
-    <h3>Delivery settings</h3>
-    <p class="settings-note">These are Cloudinary URL settings on this link.</p>
-    <div class="transform-chips">
-      ${tokens.length ? tokens.map((token) => renderTokenChip(token)).join("") : "<span>None</span>"}
+      ${sizeStatus}
+      <table class="detail-meta-table">
+        <tbody>
+          <tr>
+            <th scope="row">URL</th>
+            <td>
+              <div class="detail-url-row">
+                <span class="detail-url" title="${escapeHtml(asset.url)}">${escapeHtml(asset.url)}</span>
+                <button type="button" class="ghost-button" id="copy-full-url">Copy</button>
+              </div>
+            </td>
+          </tr>
+          <tr><th scope="row">Service</th><td>Cloudinary</td></tr>
+          <tr><th scope="row">Content-Type</th><td>${escapeHtml(valueOrDash(servedEntry?.contentType || derivedFormat, measuring && !servedEntry))}</td></tr>
+          <tr><th scope="row">Content-Length</th><td>${escapeHtml(valueOrDash(sizeLabel(servedEntry), measuring && !servedEntry))}</td></tr>
+          <tr><th scope="row">Served dimensions</th><td>${escapeHtml(valueOrDash(formatDimWithAspect(servedDims.width, servedDims.height), measuring && !servedEntry))}</td></tr>
+          <tr><th scope="row">Display dimensions</th><td>${escapeHtml(formatDimWithAspect(displayW, displayH))}</td></tr>
+          <tr><th scope="row">Derived request</th><td>${escapeHtml(formatDimWithAspect(derivedWidth, derivedHeight))}</td></tr>
+        </tbody>
+      </table>
+
+      <h3 class="detail-section-title">Original vs derived</h3>
+      <div class="compare-wrap">
+        <table class="compare-table">
+          <thead>
+            <tr>
+              <th scope="col"></th>
+              <th scope="col">Original</th>
+              <th scope="col">Derived</th>
+              <th scope="col">Info</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${renderComparisonRow("Bytes", comparison.bytes)}
+            ${renderComparisonRow("Dimensions", comparison.dimensions)}
+            ${renderComparisonRow("Format", comparison.format)}
+          </tbody>
+        </table>
+      </div>
+
+      <p class="size-legend">Original is the untransformed delivery. Derived is what’s on the page now. Suggested optimized size still appears under Recommendations when available.</p>
+      <div class="size-grid">
+        <div class="size-cell">
+          <span>Full original</span>
+          <strong>${measuring && !originalEntry ? "…" : sizeLabel(originalEntry)}</strong>
+        </div>
+        <div class="size-cell">
+          <span>On the page now</span>
+          <strong>${measuring && !servedEntry ? "…" : sizeLabel(servedEntry)}</strong>
+        </div>
+        <div class="size-cell">
+          <span>With suggested fixes</span>
+          <strong>${!optimizedUrl ? "—" : (measuring && !sizeFor(optimizedUrl) ? "…" : sizeLabel(sizeFor(optimizedUrl)))}</strong>
+          ${optimizedUrl && !measuring ? `<em>${formatSavings(bytesOf(servedEntry), bytesOf(sizeFor(optimizedUrl)))}</em>` : ""}
+        </div>
+      </div>
+    </div>
+
+    <div class="detail-panel" data-detail-panel="transformations" ${activeTab === "transformations" ? "" : "hidden"}>
+      <div class="transform-meta-grid">
+        <div><span>Public ID</span><strong title="${escapeHtml(publicMeta.publicId)}">${escapeHtml(publicMeta.publicId)}</strong></div>
+        <div><span>Resource type</span><strong>${escapeHtml(asset.resourceType || parsed?.resourceType || "—")}</strong></div>
+        <div><span>Type</span><strong>${escapeHtml(parsed?.deliveryType || asset.deliveryType || "—")}</strong></div>
+        <div><span>Version</span><strong>${escapeHtml(publicMeta.version)}</strong></div>
+        <div><span>Extension</span><strong>${escapeHtml(publicMeta.extension)}</strong></div>
+        <div><span>Cloud</span><strong>${escapeHtml(asset.cloudName || "—")}</strong></div>
+        <div><span>URL suffix</span><strong>${escapeHtml(publicMeta.seoSuffix)}</strong></div>
+        <div><span>Signature</span><strong>${parsed?.isSigned ? "Signed / private" : "—"}</strong></div>
+        <div><span>URL</span><strong><a href="${escapeHtml(asset.url)}" target="_blank" rel="noreferrer">Open delivery link</a></strong></div>
+      </div>
+
+      <div class="transform-seq-header">
+        <span>Seq#</span>
+        <span>Transformations</span>
+      </div>
+      ${sequences.length ? `
+        <ol class="transform-seq-list">
+          ${sequences.map((sequence) => `
+            <li>
+              <div class="transform-seq-top">
+                <span class="transform-seq-num">${sequence.seq}</span>
+                <code class="transform-seq-raw">${escapeHtml(sequence.raw)}</code>
+              </div>
+              <ul class="transform-seq-breakdown">
+                ${sequence.items.map((item) => `
+                  <li><strong>${escapeHtml(item.label)}:</strong> ${escapeHtml(item.value)}</li>
+                `).join("")}
+              </ul>
+            </li>
+          `).join("")}
+        </ol>
+      ` : `<p class="detail-muted">No transformation components on this delivery URL.</p>`}
+
+      <h3 class="detail-section-title">Token chips</h3>
+      <div class="transform-chips">
+        ${tokens.length ? tokens.map((token) => renderTokenChip(token)).join("") : "<span>None</span>"}
+      </div>
+    </div>
+
+    <div class="detail-panel" data-detail-panel="recommendations" ${activeTab === "recommendations" ? "" : "hidden"}>
+      <div class="dimension-chips" aria-label="Image dimensions">
+        <span class="badge badge-dims" title="Source asset size without transformations"><em>Original dimensions</em> ${escapeHtml(dimensionLabel(originalEntry, { measuring }))}</span>
+        <span class="badge badge-dims" title="Requested transformation size from the delivery URL"><em>Derived dimensions</em> ${escapeHtml(derivedDimensionLabel(asset, servedEntry, { measuring }))}</span>
+        <span class="badge badge-dims" title="Pixels actually delivered to the browser"><em>Served dimensions</em> ${escapeHtml(dimensionLabel(servedEntry, { measuring }))}</span>
+      </div>
+      <h3 class="detail-section-title">Findings</h3>
+      <ul class="findings-list">
+        ${findings.length ? findings.map((item) => `
+          <li>
+            <div class="finding-header">
+              <span class="badge badge-${item.severity}">${escapeHtml(severityLabel(item.severity))}</span>
+              ${item.impact ? `<span class="badge badge-impact">${escapeHtml(impactLabel(item.impact))}</span>` : ""}
+              <strong class="finding-title">${escapeHtml(item.title || item.message)}</strong>
+            </div>
+            ${item.why ? `<p class="finding-why"><span>Why this matters</span> ${escapeHtml(item.why)}</p>` : ""}
+            ${item.action ? `<p class="finding-action"><span>What to do</span> ${escapeHtml(item.action)}</p>` : ""}
+            ${item.fixOwner ? `<p class="finding-owner"><span>Who can usually fix this</span> ${escapeHtml(fixOwnerLabel(item.fixOwner))}</p>` : ""}
+            ${item.docsUrl ? `<div><a href="${escapeHtml(item.docsUrl)}" target="_blank" rel="noreferrer">Learn more in Cloudinary docs</a></div>` : ""}
+          </li>
+        `).join("") : "<li>No issues detected for this asset.</li>"}
+      </ul>
+      ${optimizedUrl ? `
+        <div class="suggested-box">
+          <strong>Suggested optimized link</strong>
+          <p class="suggested-intro">For your developer / implementation — built from the suggestions above.</p>
+          <code id="suggested-url">${escapeHtml(optimizedUrl)}</code>
+          <button type="button" class="ghost-button" id="copy-suggested">Copy URL</button>
+        </div>
+      ` : ""}
     </div>
   `;
+
+  bindDetailTabs();
+  fillDetailPalette(asset);
 
   document.getElementById("copy-full-url")?.addEventListener("click", async (event) => {
     const button = event.currentTarget;
     try {
       await navigator.clipboard.writeText(asset.url);
       button.textContent = "Copied";
-      setTimeout(() => { button.textContent = "Copy full URL"; }, 1200);
+      setTimeout(() => { button.textContent = "Copy"; }, 1200);
     } catch {
       button.textContent = "Copy failed";
     }
@@ -630,10 +907,49 @@ const renderDetailShell = (asset, { measuring = false } = {}) => {
   });
 };
 
+const renderNonCloudinaryDetail = (asset) => {
+  const name = assetDisplayName(asset);
+  const preview = asset.mediaType === "video"
+    ? `<div class="asset-thumb is-video detail-preview-placeholder">Video</div>`
+    : `<img class="detail-preview" src="${escapeHtml(asset.url)}" alt="" referrerpolicy="no-referrer" title="${escapeHtml(asset.url)}">`;
+
+  els.detail.innerHTML = `
+    ${preview}
+    <p class="detail-title" title="${escapeHtml(name)}">${escapeHtml(name)}</p>
+    <p class="detail-url-row">
+      <span class="detail-url" title="${escapeHtml(asset.url)}">${escapeHtml(asset.url)}</span>
+      <button type="button" class="ghost-button" id="copy-full-url">Copy full URL</button>
+    </p>
+    <div class="asset-meta-top">
+      <span class="badge ${badgeClass(asset.classification)}">${classificationLabel(asset.classification)}</span>
+      <span class="badge badge-type">${escapeHtml(asset.mediaType)}</span>
+      <span class="badge badge-other">Preview only</span>
+      ${asset.hostname ? `<span class="badge badge-type">${escapeHtml(asset.hostname)}</span>` : ""}
+    </div>
+    <p class="detail-note">This file isn’t delivered through Cloudinary. No optimization analysis or size comparison is run for it—preview only.</p>
+  `;
+
+  document.getElementById("copy-full-url")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    try {
+      await navigator.clipboard.writeText(asset.url);
+      button.textContent = "Copied";
+      setTimeout(() => { button.textContent = "Copy full URL"; }, 1200);
+    } catch {
+      button.textContent = "Copy failed";
+    }
+  });
+};
+
 const renderDetail = async () => {
   const asset = listedAssets().find((item) => assetKey(item) === state.selectedId);
   if (!asset) {
-    els.detail.innerHTML = `<p class="detail-empty">Open More details to see file sizes and suggested improvements.</p>`;
+    els.detail.innerHTML = `<p class="detail-empty">Select an item from the list to see file sizes and suggested improvements.</p>`;
+    return;
+  }
+
+  if (!isAnalyzedAsset(asset)) {
+    renderNonCloudinaryDetail(asset);
     return;
   }
 
@@ -664,6 +980,7 @@ const runScan = async (rawUrl) => {
   setError("");
   state.scan = null;
   state.selectedId = null;
+  state.detailTab = "summary";
   state.sizes = new Map();
   state.page = 1;
   els.results.hidden = true;
@@ -678,9 +995,10 @@ const runScan = async (rawUrl) => {
     });
     state.scan = result;
     const listed = result.assets.filter(isListedAsset);
-    state.selectedId = null;
+    const preferred = listed.find(isAnalyzedAsset) || listed[0];
+    state.selectedId = preferred ? assetKey(preferred) : null;
     history.replaceState({}, "", replaceAnalyzerQuery(window.location, { scan: result.requestedUrl }));
-    setStatus(`Scan complete · ${listed.length} Cloudinary image(s)/video(s) in the list · ${result.summary.other} from other sources`);
+    setStatus(`Scan complete · ${listed.length} media item(s) in the list · ${result.summary.cloudinary + result.summary.customOrigin} Cloudinary · ${result.summary.other} other`);
     await refreshViews();
   } catch (error) {
     if (error.name === "AbortError") {
@@ -699,11 +1017,21 @@ els.form.addEventListener("submit", (event) => {
   runScan(els.input.value);
 });
 
-document.querySelectorAll(".filter-chip").forEach((chip) => {
+document.querySelectorAll(".filter-row-primary .filter-chip").forEach((chip) => {
   chip.addEventListener("click", () => {
-    document.querySelectorAll(".filter-chip").forEach((node) => node.classList.remove("is-active"));
+    document.querySelectorAll(".filter-row-primary .filter-chip").forEach((node) => node.classList.remove("is-active"));
     chip.classList.add("is-active");
     state.filter = chip.dataset.filter;
+    state.page = 1;
+    renderList();
+  });
+});
+
+document.querySelectorAll(".filter-row-media .filter-chip").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    document.querySelectorAll(".filter-row-media .filter-chip").forEach((node) => node.classList.remove("is-active"));
+    chip.classList.add("is-active");
+    state.mediaFilter = chip.dataset.mediaFilter;
     state.page = 1;
     renderList();
   });
@@ -827,9 +1155,9 @@ els.exportSummary?.addEventListener("click", () => {
   const text = buildCustomerSummaryText({
     pageUrl: state.scan.pageUrl,
     summary: state.scan.summary,
-    assets: listedAssets()
+    assets: analyzedAssets()
   });
-  downloadBlob("cloudinary-media-analyzer-summary.txt", text, "text/plain");
+  downloadBlob("cloudinary-media-analyzer-summary.html", text, "text/html;charset=utf-8");
 });
 
 const boot = () => {
