@@ -20,6 +20,7 @@ import {
   buildCustomerSummaryText,
   buildExecutiveNarrative,
   buildFetchOptimizedUrl,
+  buildGeneralSuggestions,
   buildThemeSummary,
   FIX_OWNER,
   IMPACT,
@@ -33,8 +34,17 @@ import {
   stripMarkdownUrlDelimiter,
   summarizeAssets
 } from "../lib/scanner.js";
-import { formatBytes, formatSavings } from "../lib/measurements.js";
+import { formatBytes, formatDimensions, formatSavings, getResourceDetails } from "../lib/measurements.js";
 import { buildAnalyzerQuery, parseAnalyzerQuery } from "../lib/deep-links.js";
+import {
+  buildOriginalDerivedComparison,
+  buildTransformationSequences,
+  describeTransformToken,
+  formatAspectRatio,
+  formatByteDelta,
+  parsePublicIdMeta,
+  resolveAssetFormat
+} from "../lib/detail-analysis.js";
 
 test("detects cloudinary hosts and delivery paths", () => {
   assert.equal(isCloudinaryHostname("res.cloudinary.com"), true);
@@ -91,13 +101,13 @@ test("recommendations add f_auto/q_auto and explain why", () => {
 
   const remote = analyzeNonCloudinaryAsset("https://images.example.com/photo.jpg");
   assert.ok(remote.suggestedUrl.includes(DEMO_FETCH_CLOUD));
-  assert.ok(remote.suggestedUrl.includes("/image/fetch/f_auto,q_auto/"));
+  assert.ok(remote.suggestedUrl.includes("/image/fetch/f_auto/q_auto/"));
   assert.match(remote.findings[0].title, /isn’t delivered through Cloudinary/i);
   assert.ok(remote.findings[0].why);
   assert.ok(remote.findings[0].action);
   assert.equal(
     buildFetchOptimizedUrl("https://images.example.com/photo.jpg"),
-    `https://res.cloudinary.com/${DEMO_FETCH_CLOUD}/image/fetch/f_auto,q_auto/${encodeURIComponent("https://images.example.com/photo.jpg")}`
+    `https://res.cloudinary.com/${DEMO_FETCH_CLOUD}/image/fetch/f_auto/q_auto/${encodeURIComponent("https://images.example.com/photo.jpg")}`
   );
 });
 
@@ -147,12 +157,15 @@ test("HTML context findings: lazy LCP, responsive markup, alt", () => {
     {
       htmlContext: {
         loading: "lazy",
+        fetchPriority: null,
         alt: "Hero",
         altMissing: false,
         hasSrcset: false,
         hasSizes: false,
         attrWidth: null,
         attrHeight: null,
+        inPicture: false,
+        seoKind: null,
         domOrder: 0,
         tag: "img"
       }
@@ -160,18 +173,25 @@ test("HTML context findings: lazy LCP, responsive markup, alt", () => {
   );
   assert.ok(lazy.findings.some((f) => f.code === "lazy_lcp_risk"));
   assert.ok(lazy.findings.some((f) => f.code === "missing_responsive_markup"));
+  assert.ok(lazy.findings.some((f) => f.code === "missing_fetchpriority_lcp"));
+  assert.ok(lazy.findings.some((f) => f.code === "missing_width_height"));
+  assert.ok(lazy.findings.some((f) => f.code === "missing_dpr_auto"));
+  assert.match(lazy.suggestedUrl, /dpr_auto/);
 
   const missingAlt = analyzeCloudinaryAsset(
     "https://res.cloudinary.com/demo/image/upload/w_400/f_auto/q_auto/v1/card.jpg",
     {
       htmlContext: {
         loading: "eager",
+        fetchPriority: null,
         alt: null,
         altMissing: true,
         hasSrcset: true,
         hasSizes: true,
         attrWidth: 400,
         attrHeight: 300,
+        inPicture: false,
+        seoKind: null,
         domOrder: 5,
         tag: "img"
       }
@@ -179,12 +199,69 @@ test("HTML context findings: lazy LCP, responsive markup, alt", () => {
   );
   assert.ok(missingAlt.findings.some((f) => f.code === "missing_alt"));
   assert.equal(missingAlt.findings.find((f) => f.code === "missing_alt").impact, IMPACT.ACCESSIBILITY);
+  assert.ok(missingAlt.findings.some((f) => f.code === "missing_lazy_below_fold"));
+
+  const artDirection = analyzeCloudinaryAsset(
+    "https://res.cloudinary.com/demo/image/upload/c_fill,w_800,h_600,g_auto/f_auto/q_auto/v1/product.jpg",
+    {
+      htmlContext: {
+        loading: "lazy",
+        fetchPriority: null,
+        alt: "Product",
+        altMissing: false,
+        hasSrcset: true,
+        hasSizes: true,
+        attrWidth: 800,
+        attrHeight: 600,
+        inPicture: false,
+        seoKind: null,
+        domOrder: 4,
+        tag: "img"
+      }
+    }
+  );
+  assert.ok(artDirection.findings.some((f) => f.code === "picture_art_direction"));
+
+  const social = analyzeCloudinaryAsset(
+    "https://res.cloudinary.com/demo/image/upload/v1/share.jpg",
+    {
+      htmlContext: {
+        loading: null,
+        fetchPriority: null,
+        alt: null,
+        altMissing: false,
+        hasSrcset: false,
+        hasSizes: false,
+        attrWidth: null,
+        attrHeight: null,
+        inPicture: false,
+        seoKind: "og:image",
+        domOrder: null,
+        tag: "meta"
+      }
+    }
+  );
+  assert.ok(social.findings.some((f) => f.code === "seo_social_image"));
 
   const withHelperGap = analyzeCloudinaryAsset(
     "https://res.cloudinary.com/demo/image/upload/w_1600/v1/wide.jpg",
     { helperStatus: "missing" }
   );
   assert.ok(withHelperGap.findings.some((f) => f.code === "missing_client_hints_path"));
+  assert.match(withHelperGap.findings.find((f) => f.code === "missing_client_hints_path").why, /Client Hints/i);
+
+  const dprWithHelper = analyzeCloudinaryAsset(
+    "https://res.cloudinary.com/demo/image/upload/w_800/f_auto/q_auto/v1/card.jpg",
+    { helperStatus: "detected" }
+  );
+  assert.equal(dprWithHelper.findings.find((f) => f.code === "missing_dpr_auto")?.severity, "warning");
+
+  const fixedDpr = analyzeCloudinaryAsset(
+    "https://res.cloudinary.com/demo/image/upload/w_800,dpr_2.0/f_auto/q_auto/v1/card.jpg"
+  );
+  assert.ok(fixedDpr.findings.some((f) => f.code === "fixed_dpr"));
+  assert.match(fixedDpr.suggestedUrl, /dpr_auto/);
+  assert.doesNotMatch(fixedDpr.suggestedUrl, /dpr_2/);
 });
 
 test("findings sort by severity then impact", () => {
@@ -259,10 +336,144 @@ test("cross-asset duplicates, themes, narrative, wins", () => {
     summary,
     assets
   });
-  assert.match(text, /customer summary/i);
-  assert.match(text, /Already looking good/i);
-  assert.match(text, /Why:/i);
-  assert.match(text, /Who can usually fix this/i);
+  assert.match(text, /<!DOCTYPE html>/i);
+  assert.match(text, /Customer Summary/);
+  assert.match(text, /Walkthrough summary/);
+  assert.match(text, /Already looking good/);
+  assert.match(text, /<strong>Why:<\/strong>/);
+  assert.match(text, /Usually fixed by/);
+  assert.match(text, /Items that need improvement/);
+  assert.match(text, /class="assets"/);
+});
+
+test("general suggestions react to helper, migration, and auto-format signals", () => {
+  const helperMissing = buildGeneralSuggestions({
+    helper: { status: "missing" },
+    total: 10,
+    other: 0,
+    cloudinary: 2,
+    customOrigin: 0,
+    withAutoFormat: 2,
+    themes: []
+  });
+  assert.ok(helperMissing.some((tip) => tip.code === "adopt_responsive_helper"));
+  assert.match(helperMissing.find((tip) => tip.code === "adopt_responsive_helper").action, /Client Hints/i);
+  assert.ok(!helperMissing.some((tip) => tip.code === "media_optimizer"));
+  assert.equal(helperMissing.length, 1);
+
+  const migrate = buildGeneralSuggestions({
+    helper: { status: "detected" },
+    total: 10,
+    other: 4,
+    cloudinary: 6,
+    customOrigin: 0,
+    withAutoFormat: 6,
+    themes: []
+  });
+  assert.ok(migrate.some((tip) => tip.code === "migrate_off_platform"));
+  assert.match(migrate.find((tip) => tip.code === "migrate_off_platform").action, /Media Optimizer/i);
+
+  const autoFormat = buildGeneralSuggestions({
+    helper: { status: "detected" },
+    total: 4,
+    other: 0,
+    cloudinary: 4,
+    customOrigin: 0,
+    withAutoFormat: 1,
+    themes: [{ code: "missing_f_auto", count: 3, impact: IMPACT.BANDWIDTH }]
+  });
+  assert.ok(autoFormat.some((tip) => tip.code === "default_f_auto_q_auto"));
+  assert.match(
+    autoFormat.find((tip) => tip.code === "default_f_auto_q_auto").action,
+    /do not put f_auto or q_auto inside the named definition/i
+  );
+  assert.ok(autoFormat.length <= 5);
+
+  const namedOnly = buildGeneralSuggestions({
+    helper: { status: "detected" },
+    total: 3,
+    other: 0,
+    cloudinary: 3,
+    customOrigin: 0,
+    withAutoFormat: 3,
+    themes: [
+      { code: "hardcoded_format", count: 1, impact: IMPACT.BANDWIDTH },
+      { code: "no_transforms", count: 1, impact: IMPACT.BANDWIDTH }
+    ]
+  });
+  assert.ok(namedOnly.some((tip) => tip.code === "named_transforms"));
+  assert.match(
+    namedOnly.find((tip) => tip.code === "named_transforms").action,
+    /Keep f_auto and q_auto out of those definitions/i
+  );
+
+  const videoOptOnly = buildGeneralSuggestions({
+    helper: { status: "detected" },
+    total: 2,
+    other: 0,
+    cloudinary: 2,
+    customOrigin: 0,
+    withAutoFormat: 2,
+    themes: [{ code: "video_optimization", count: 2, impact: IMPACT.VIDEO }]
+  });
+  assert.ok(!videoOptOnly.some((tip) => tip.code === "video_adaptive"));
+  assert.ok(videoOptOnly.some((tip) => tip.code === "default_f_auto_q_auto"));
+
+  const empty = buildGeneralSuggestions({
+    helper: { status: "unknown" },
+    total: 0,
+    other: 0,
+    cloudinary: 0,
+    customOrigin: 0,
+    withAutoFormat: 0,
+    themes: []
+  });
+  assert.deepEqual(empty, []);
+
+  const summary = summarizeAssets([
+    {
+      classification: "cloudinary",
+      analysis: {
+        parsed: { tokens: ["w_400"] },
+        findings: [
+          { severity: "warning", code: "missing_f_auto", impact: IMPACT.BANDWIDTH, title: "Format" }
+        ]
+      }
+    },
+    {
+      classification: "other",
+      analysis: { findings: [] }
+    },
+    {
+      classification: "other",
+      analysis: { findings: [] }
+    },
+    {
+      classification: "other",
+      analysis: { findings: [] }
+    }
+  ], { helper: { status: "missing" } });
+  assert.ok(summary.generalSuggestions.some((tip) => tip.code === "adopt_responsive_helper"));
+  assert.ok(summary.generalSuggestions.some((tip) => tip.code === "migrate_off_platform"));
+  assert.ok(summary.generalSuggestions.some((tip) => tip.code === "default_f_auto_q_auto"));
+
+  const exportText = buildCustomerSummaryText({
+    pageUrl: "https://example.com",
+    summary,
+    assets: []
+  });
+  assert.match(exportText, /General suggestions/i);
+  assert.match(exportText, /automatic format and quality/i);
+});
+
+test("named transformation findings warn not to hide f_auto/q_auto", () => {
+  const analysis = analyzeCloudinaryAsset(
+    "https://res.cloudinary.com/demo/image/upload/t_thumb/v1/sample.jpg"
+  );
+  const named = analysis.findings.find((f) => f.code === "named_transformation");
+  assert.ok(named);
+  assert.match(named.why, /not effective inside a named definition/i);
+  assert.match(named.action, /t_your_preset\/f_auto\/q_auto/i);
 });
 
 test("scanner helpers validate pages and srcset", () => {
@@ -282,9 +493,60 @@ test("scanner helpers validate pages and srcset", () => {
 
 test("formatters and deep links", () => {
   assert.equal(formatBytes(1500), "1.5 KB");
+  assert.equal(formatDimensions(1920, 1080), "1920×1080");
+  assert.equal(formatDimensions(800, null), "800×—");
+  assert.equal(formatDimensions(0, 0), "—");
   assert.equal(formatSavings(1000, 700), "−300 B (30%)");
+  assert.deepEqual(
+    getResourceDetails("https://example.com/a.jpg", {
+      getEntriesByName: () => [{
+        encodedBodySize: 0,
+        transferSize: 0,
+        serverTiming: [{ name: "content-info", description: "bytes=1234,w=1600,h=900" }]
+      }]
+    }),
+    { bytes: 1234, transferBytes: 0, wasCached: false, width: 1600, height: 900 }
+  );
   assert.deepEqual(parseAnalyzerQuery("?scan=https%3A%2F%2Fexample.com"), {
     scan: "https://example.com"
   });
   assert.equal(buildAnalyzerQuery({ scan: "https://example.com" }), "?scan=https%3A%2F%2Fexample.com");
+});
+
+test("detail analysis: formats, sequences, original vs derived", () => {
+  assert.equal(formatAspectRatio(265, 353), "265:353");
+  assert.equal(resolveAssetFormat({ contentType: "image/webp" }), "webp");
+  assert.equal(resolveAssetFormat({ tokens: ["f_auto"], url: "https://res.cloudinary.com/demo/image/upload/v1/a.jpg" }), "auto");
+  assert.equal(describeTransformToken("ar_3:4").label, "Aspect ratio");
+  assert.equal(describeTransformToken("c_fill").value, "fill");
+  assert.equal(describeTransformToken("w_265").value, "265");
+
+  const parsed = parseCloudinaryUrl(
+    "https://res.cloudinary.com/demo/image/upload/ar_3:4,c_fill,g_auto,w_265/dpr_auto,q_auto/v1710000000/folder/hero.jpg"
+  );
+  const meta = parsePublicIdMeta(parsed);
+  assert.equal(meta.publicId, "folder/hero");
+  assert.equal(meta.version, "v1710000000");
+  assert.equal(meta.extension, "jpg");
+
+  const sequences = buildTransformationSequences(parsed.transformationSegments);
+  assert.equal(sequences.length, 2);
+  assert.equal(sequences[0].raw, "ar_3:4,c_fill,g_auto,w_265");
+  assert.ok(sequences[0].items.some((item) => item.label === "Width" && item.value === "265"));
+  assert.equal(sequences[1].raw, "dpr_auto,q_auto");
+
+  const comparison = buildOriginalDerivedComparison({
+    originalBytes: 272540,
+    derivedBytes: 18572,
+    originalWidth: 376,
+    originalHeight: 500,
+    derivedWidth: 265,
+    derivedHeight: 353,
+    originalFormat: "jpg",
+    derivedFormat: "webp"
+  });
+  assert.match(comparison.bytes.info, /↓/);
+  assert.equal(comparison.bytes.improved, true);
+  assert.equal(comparison.format.info, "≠");
+  assert.match(formatByteDelta(1000, 250), /↓ 75\.00%/);
 });
